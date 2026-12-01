@@ -1,4 +1,4 @@
-# sub2_specnew
+﻿# sub2_specnew
 
 Measures how well fixed-size candidate pools, built from the target's hidden
 states at one position, cover the next few tokens of the target's greedy
@@ -21,6 +21,12 @@ tokens by default) and cached in the run folder.
 
 ```bash
 pip install -r requirements.txt
+# 1. check model folder, prompt sets, versions; --load adds a GPU hook/alignment check (~1 min)
+python -m spn.preflight --model /path/to/Qwen3-4B --load
+# 2. smoke run: 2 eval sets x 2 prompts, small calibration, a few minutes
+MODEL=/path/to/Qwen3-4B bash scripts/run_coverage.sh --run runs/smoke --sets mgsm_en wmt_en-zh \
+    --per-set 2 --calib-n 20 --clusters 64 --scan-layers 12,24,30 --batch-size 4
+# 3. full run
 MODEL=/path/to/Qwen3-4B PY=python CUDA_VISIBLE_DEVICES=1 bash scripts/run_coverage.sh
 python -m unittest discover -s tests       # CPU, torch only
 ```
@@ -43,6 +49,7 @@ spn/model_io.py    greedy trajectories (cached) and hooked hidden states
 spn/pools.py       pool merging, coverage, orthogonal residual, tallies
 spn/linear.py      streamed ridge regression, spherical k-means
 spn/coverage.py    the measurement
+spn/preflight.py   checks model folder, prompt sets, versions, hook alignment
 scripts/run_coverage.sh
 tests/test_pools.py
 ```
