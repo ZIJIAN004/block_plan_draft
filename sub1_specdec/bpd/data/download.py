@@ -80,8 +80,17 @@ def fetch(endpoint: str, repo: str, sha: str, path: str, dest: Path) -> None:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    subprocess.run(CURL + ["-C", "-", "-o", str(part), f"{endpoint}/datasets/{repo}/resolve/{sha}/{path}"],
-                   check=True)
+    # No curl --retry here: a retry after a mid-transfer drop does not resume and
+    # corrupts the file. ``with_retries`` reruns this function, and ``-C -``
+    # resumes from the .part on disk.
+    url = f"{endpoint}/datasets/{repo}/resolve/{sha}/{path}"
+    subprocess.run(["curl", "-fsSL", "--connect-timeout", "20", "-C", "-", "-o", str(part), url], check=True)
+    if path.endswith(".parquet"):
+        with part.open("rb") as h:
+            h.seek(-4, 2)
+            if h.read(4) != b"PAR1":
+                part.unlink()
+                raise IOError(f"{path}: truncated download (no parquet footer), will refetch")
     part.rename(dest)
     print(f"    done {dest.stat().st_size >> 20} MB", flush=True)
 
