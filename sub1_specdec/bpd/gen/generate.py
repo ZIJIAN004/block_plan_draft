@@ -45,6 +45,8 @@ def main() -> None:
     ap.add_argument("--max-model-len", type=int, default=6144)
     ap.add_argument("--gpu-memory-utilization", type=float, default=0.5,
                     help="share of the card vLLM may take (0.5 of a 24 GB 4090 = 12 GB)")
+    ap.add_argument("--max-num-batched-tokens", type=int, default=2048,
+                    help="prefill chunk size; vLLM's 8192 default OOMs a capped 4090 after KV allocation")
     ap.add_argument("--chunk", type=int, default=1000)
     ap.add_argument("--limit", type=int, default=0, help="only the first N prompts (smoke test)")
     args = ap.parse_args()
@@ -80,7 +82,8 @@ def main() -> None:
         print(f"skipped {len(skipped)} prompts longer than {budget} tokens", flush=True)
 
     llm = LLM(model=args.model, dtype="bfloat16", max_model_len=args.max_model_len,
-              gpu_memory_utilization=args.gpu_memory_utilization, seed=0)
+              gpu_memory_utilization=args.gpu_memory_utilization,
+              max_num_batched_tokens=args.max_num_batched_tokens, seed=0)
     params = SamplingParams(temperature=0.0, max_tokens=args.max_new_tokens)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

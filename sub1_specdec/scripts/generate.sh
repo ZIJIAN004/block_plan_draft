@@ -19,6 +19,7 @@ OUT="${OUT:-data/responses}"
 for split in val train; do
     "$PY_BIN" -m bpd.gen.generate --model "$MODEL" \
         --prompts "data/prompts/$split.jsonl" --out "$OUT/$split.jsonl" \
-        --gpu-memory-utilization "${GPU_UTIL:-0.5}" --limit "${LIMIT:-0}"
+        --gpu-memory-utilization "${GPU_UTIL:-0.5}" --limit "${LIMIT:-0}" \
+        --max-num-batched-tokens "${MAX_BATCHED:-2048}"
     "$PY_BIN" -m bpd.gen.check_responses "$OUT/$split.jsonl"
 done
