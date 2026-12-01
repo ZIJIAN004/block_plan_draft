@@ -3,7 +3,7 @@
     python -m bpd.data.download --out data/raw
 
 Behind a blocked Hugging Face, set ``HF_ENDPOINT=https://hf-mirror.com`` first;
-huggingface_hub reads it. Every repo's resolved commit sha is written to
+this script reads it. Every repo's resolved commit sha is written to
 ``<out>/manifest.json`` so a rebuild can pin the same data (``--revisions``).
 
 Sizes (2026-12-01): WildChat-1M 14 parquet shards, about 3.4 GB in total. Every
@@ -58,6 +58,13 @@ def with_retries(fn, *args, attempts: int = 6, **kwargs):
             time.sleep(wait)
 
 
+def repo_revision(endpoint: str, repo: str, revision: str) -> dict:
+    """Commit sha and full file list of a dataset repo in one API call (stdlib only)."""
+    import urllib.request
+    with urllib.request.urlopen(f"{endpoint}/api/datasets/{repo}/revision/{revision}", timeout=60) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def fetch(endpoint: str, repo: str, sha: str, path: str, dest: Path, chunk: int = 1 << 20) -> None:
     """Plain HTTP download of one repo file (honours https_proxy), resumable via ``.part``.
 
@@ -101,9 +108,6 @@ def main() -> None:
     ap.add_argument("--revisions", type=Path, help="manifest.json of an earlier download to pin commits")
     args = ap.parse_args()
 
-    from huggingface_hub import HfApi
-
-    api = HfApi()
     endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
     pinned = json.loads(args.revisions.read_text("utf-8"))["repos"] if args.revisions else {}
     manifest_path = args.out / "manifest.json"
@@ -112,8 +116,9 @@ def main() -> None:
 
     for key in args.only or sorted(REPOS):
         repo = REPOS[key]
-        sha = pinned.get(key, {}).get("sha") or with_retries(api.dataset_info, repo).sha
-        files = wanted_files(key, with_retries(api.list_repo_files, repo, repo_type="dataset", revision=sha))
+        info = with_retries(repo_revision, endpoint, repo, pinned.get(key, {}).get("sha") or "main")
+        sha = info["sha"]
+        files = wanted_files(key, [s["rfilename"] for s in info["siblings"]])
         local = args.out / key
         for f in files:
             print(f"[{key}] {repo}@{sha[:8]} {f}", flush=True)
