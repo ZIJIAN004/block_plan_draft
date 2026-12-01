@@ -16,6 +16,13 @@ source scripts/wsl_keepalive.sh
 start_wsl_keepalive "$$" < /dev/null || true
 
 PY_BIN="${PY:-python}"
+
+# tmux sessions start from the tmux server's environment, which may lack the
+# login shell's proxy; without it every download hangs on the lab host.
+if [ -z "${https_proxy:-}${HTTPS_PROXY:-}" ]; then
+    echo "WARNING: no https_proxy in this environment. On the lab host start with" >&2
+    echo "  tmux new -d -s NAME \"export https_proxy=\$https_proxy http_proxy=\$http_proxy; ...\"" >&2
+fi
 STEP="${1:-all}"
 shift || true
 
