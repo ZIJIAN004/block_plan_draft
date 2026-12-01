@@ -1,0 +1,3 @@
+# coverage measurement (GPU)
+torch
+transformers>=4.56
