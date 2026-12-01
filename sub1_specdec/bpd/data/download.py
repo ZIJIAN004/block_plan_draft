@@ -58,47 +58,32 @@ def with_retries(fn, *args, attempts: int = 6, **kwargs):
             time.sleep(wait)
 
 
+# All network traffic goes through curl: behind the lab host's proxy, Python's TLS
+# (huggingface_hub/httpx and urllib alike) kept timing out, while curl through the
+# same proxy ran at ~12 MB/s. curl honours https_proxy by itself.
+CURL = ["curl", "-fsSL", "--connect-timeout", "20", "--retry", "5", "--retry-all-errors", "--retry-delay", "3"]
+
+
 def repo_revision(endpoint: str, repo: str, revision: str) -> dict:
-    """Commit sha and full file list of a dataset repo in one API call (stdlib only)."""
-    import urllib.request
-    with urllib.request.urlopen(f"{endpoint}/api/datasets/{repo}/revision/{revision}", timeout=60) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    """Commit sha and full file list of a dataset repo in one API call."""
+    import subprocess
+    out = subprocess.run(CURL + ["-m", "120", f"{endpoint}/api/datasets/{repo}/revision/{revision}"],
+                         check=True, capture_output=True).stdout
+    return json.loads(out.decode("utf-8"))
 
 
-def fetch(endpoint: str, repo: str, sha: str, path: str, dest: Path, chunk: int = 1 << 20) -> None:
-    """Plain HTTP download of one repo file (honours https_proxy), resumable via ``.part``.
-
-    huggingface_hub's own transfer stalled behind the lab host's proxy while curl
-    through the same proxy ran at ~12 MB/s, so file bytes go through urllib.
-    """
-    import urllib.request
+def fetch(endpoint: str, repo: str, sha: str, path: str, dest: Path) -> None:
+    """Download one repo file, resuming an earlier ``.part`` (curl -C -)."""
+    import subprocess
 
     if dest.exists():
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    have = part.stat().st_size if part.exists() else 0
-    req = urllib.request.Request(f"{endpoint}/datasets/{repo}/resolve/{sha}/{path}",
-                                 headers={"Range": f"bytes={have}-"} if have else {})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        if have and resp.status != 206:   # server ignored the range: start over
-            have = 0
-        total = have + int(resp.headers.get("Content-Length") or 0)
-        next_report = have + (100 << 20)
-        with part.open("ab" if have else "wb") as f:
-            while True:
-                buf = resp.read(chunk)
-                if not buf:
-                    break
-                f.write(buf)
-                have += len(buf)
-                if have >= next_report:
-                    print(f"    {have >> 20} / {total >> 20} MB", flush=True)
-                    next_report += 100 << 20
-    if total and have != total:
-        raise IOError(f"{path}: got {have} of {total} bytes")
+    subprocess.run(CURL + ["-C", "-", "-o", str(part), f"{endpoint}/datasets/{repo}/resolve/{sha}/{path}"],
+                   check=True)
     part.rename(dest)
-    print(f"    done {have >> 20} MB", flush=True)
+    print(f"    done {dest.stat().st_size >> 20} MB", flush=True)
 
 
 def main() -> None:
