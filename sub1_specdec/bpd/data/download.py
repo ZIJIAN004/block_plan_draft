@@ -44,6 +44,20 @@ def wanted_files(key: str, all_files: list[str]) -> list[str]:
     raise KeyError(key)
 
 
+def with_retries(fn, *args, attempts: int = 6, **kwargs):
+    """Retry a Hub call: proxies on the lab host drop TLS connections now and then."""
+    import time
+    for i in range(attempts):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # network errors come from several libraries
+            if i == attempts - 1:
+                raise
+            wait = 5 * 2 ** i
+            print(f"  retry {i + 1}/{attempts - 1} in {wait}s after {type(exc).__name__}: {exc}", flush=True)
+            time.sleep(wait)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, default=Path("data/raw"))
@@ -61,12 +75,12 @@ def main() -> None:
 
     for key in args.only or sorted(REPOS):
         repo = REPOS[key]
-        sha = pinned.get(key, {}).get("sha") or api.dataset_info(repo).sha
-        files = wanted_files(key, api.list_repo_files(repo, repo_type="dataset", revision=sha))
+        sha = pinned.get(key, {}).get("sha") or with_retries(api.dataset_info, repo).sha
+        files = wanted_files(key, with_retries(api.list_repo_files, repo, repo_type="dataset", revision=sha))
         local = args.out / key
         for f in files:
             print(f"[{key}] {repo}@{sha[:8]} {f}", flush=True)
-            hf_hub_download(repo, f, repo_type="dataset", revision=sha, local_dir=local)
+            with_retries(hf_hub_download, repo, f, repo_type="dataset", revision=sha, local_dir=local)
         manifest["repos"][key] = {"repo": repo, "sha": sha, "files": files}
         args.out.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), "utf-8")
