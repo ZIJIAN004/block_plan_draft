@@ -58,6 +58,42 @@ def with_retries(fn, *args, attempts: int = 6, **kwargs):
             time.sleep(wait)
 
 
+def fetch(endpoint: str, repo: str, sha: str, path: str, dest: Path, chunk: int = 1 << 20) -> None:
+    """Plain HTTP download of one repo file (honours https_proxy), resumable via ``.part``.
+
+    huggingface_hub's own transfer stalled behind the lab host's proxy while curl
+    through the same proxy ran at ~12 MB/s, so file bytes go through urllib.
+    """
+    import urllib.request
+
+    if dest.exists():
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    have = part.stat().st_size if part.exists() else 0
+    req = urllib.request.Request(f"{endpoint}/datasets/{repo}/resolve/{sha}/{path}",
+                                 headers={"Range": f"bytes={have}-"} if have else {})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        if have and resp.status != 206:   # server ignored the range: start over
+            have = 0
+        total = have + int(resp.headers.get("Content-Length") or 0)
+        next_report = have + (100 << 20)
+        with part.open("ab" if have else "wb") as f:
+            while True:
+                buf = resp.read(chunk)
+                if not buf:
+                    break
+                f.write(buf)
+                have += len(buf)
+                if have >= next_report:
+                    print(f"    {have >> 20} / {total >> 20} MB", flush=True)
+                    next_report += 100 << 20
+    if total and have != total:
+        raise IOError(f"{path}: got {have} of {total} bytes")
+    part.rename(dest)
+    print(f"    done {have >> 20} MB", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", type=Path, default=Path("data/raw"))
@@ -65,9 +101,10 @@ def main() -> None:
     ap.add_argument("--revisions", type=Path, help="manifest.json of an earlier download to pin commits")
     args = ap.parse_args()
 
-    from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub import HfApi
 
     api = HfApi()
+    endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
     pinned = json.loads(args.revisions.read_text("utf-8"))["repos"] if args.revisions else {}
     manifest_path = args.out / "manifest.json"
     manifest = json.loads(manifest_path.read_text("utf-8")) if manifest_path.exists() else {"repos": {}}
@@ -80,7 +117,7 @@ def main() -> None:
         local = args.out / key
         for f in files:
             print(f"[{key}] {repo}@{sha[:8]} {f}", flush=True)
-            with_retries(hf_hub_download, repo, f, repo_type="dataset", revision=sha, local_dir=local)
+            with_retries(fetch, endpoint, repo, sha, f, local / f)
         manifest["repos"][key] = {"repo": repo, "sha": sha, "files": files}
         args.out.mkdir(parents=True, exist_ok=True)
         manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), "utf-8")
