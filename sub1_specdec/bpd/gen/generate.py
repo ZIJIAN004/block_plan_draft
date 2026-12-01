@@ -30,10 +30,32 @@ def read_jsonl(path: Path) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def done_ids(path: Path) -> set[str]:
+def salvage_ids(path: Path) -> set[str]:
+    """Return ids already recorded in ``path``, dropping a truncated trailing line if crashed mid-write."""
     if not path.exists():
         return set()
-    return {r["id"] for r in read_jsonl(path)}
+    raw = path.read_text(encoding="utf-8")
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    valid: list[str] = []
+    ids: set[str] = set()
+    dropped = False
+    for i, ln in enumerate(lines):
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            if i == len(lines) - 1:
+                dropped = True
+                break
+            raise
+        ids.add(obj["id"])
+        valid.append(ln)
+    if dropped or (raw and not raw.endswith("\n")):
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text("".join(ln + "\n" for ln in valid), encoding="utf-8")
+        tmp.replace(path)
+        if dropped:
+            print(f"dropped 1 truncated trailing line from {path} ({len(valid)} intact)", flush=True)
+    return ids
 
 
 def main() -> None:
@@ -57,7 +79,8 @@ def main() -> None:
     records = read_jsonl(args.prompts)
     if args.limit:
         records = records[:args.limit]
-    finished = done_ids(args.out)
+    skipped_path = args.out.with_suffix(".skipped.jsonl")
+    finished = salvage_ids(args.out) | salvage_ids(skipped_path)
     todo = [r for r in records if r["id"] not in finished]
     print(f"{len(records)} prompts, {len(finished)} already done, {len(todo)} to generate", flush=True)
     if not todo:
@@ -76,7 +99,7 @@ def main() -> None:
             ready.append((r, text, n))
     if skipped:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        with args.out.with_suffix(".skipped.jsonl").open("a", encoding="utf-8") as f:
+        with skipped_path.open("a", encoding="utf-8") as f:
             for s in skipped:
                 f.write(json.dumps(s) + "\n")
         print(f"skipped {len(skipped)} prompts longer than {budget} tokens", flush=True)
@@ -92,12 +115,13 @@ def main() -> None:
         batch = ready[start:start + args.chunk]
         outs = llm.generate([text for _, text, _ in batch], params, use_tqdm=False)
         with args.out.open("a", encoding="utf-8") as f:
-            for (r, text, n), o in zip(batch, outs):
+            for (r, text, n), o in zip(batch, outs, strict=True):
                 c = o.outputs[0]
                 rec = dict(r, prompt_text=text, response=c.text, prompt_tokens=n,
                            response_tokens=len(c.token_ids), finish_reason=c.finish_reason)
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 n_tok += len(c.token_ids)
+            f.flush()
         n_done += len(batch)
         dt = time.time() - t0
         print(f"{n_done}/{len(ready)} done, {n_tok / dt:.0f} new tok/s, "

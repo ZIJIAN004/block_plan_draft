@@ -126,5 +126,19 @@ class FilterTest(unittest.TestCase):
         self.assertNotEqual(bp.rank_int(42, "x"), bp.rank_int(43, "x"))
 
 
+class ResumeSalvageTest(unittest.TestCase):
+    def test_salvage_drops_truncated_tail_only(self):
+        import json, tempfile
+        from pathlib import Path
+        from bpd.gen.generate import salvage_ids
+
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "out.jsonl"
+            p.write_text('{"id": "a"}\n{"id": "b"}\n{"id": "trunc', encoding="utf-8")
+            self.assertEqual(salvage_ids(p), {"a", "b"})
+            self.assertEqual([json.loads(s)["id"] for s in p.read_text("utf-8").splitlines()], ["a", "b"])
+            self.assertTrue(p.read_text("utf-8").endswith("\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
