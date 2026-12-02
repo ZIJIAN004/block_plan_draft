@@ -482,10 +482,15 @@ class BlockDrafter(nn.Module):
 
             if checkpoint_chunks and torch.is_grad_enabled() and h_c.requires_grad:
                 chunk_loss = grad_checkpoint(
-                    lambda _h: self._chunk_loss_value(
-                        _h, ver_c, tok_c, slot_w, total_weight, ce_weight, tv_weight, sub_c
-                    ),
+                    self._chunk_loss_value,
                     h_c,
+                    ver_c,
+                    tok_c,
+                    slot_w,
+                    total_weight,
+                    ce_weight,
+                    tv_weight,
+                    sub_c,
                     use_reentrant=False,
                 )
             else:

@@ -102,7 +102,7 @@ class ModelVariantsTest(unittest.TestCase):
         for v in ("a", "b", "c", "d", "e"):
             cfg = self._tiny_cfg(v)
             model = BlockDrafter(cfg)
-            out = model.forward_blocks(aux, input_ids, loss_mask, last, max_anchors=6)
+            out = model.forward_blocks(aux, input_ids, loss_mask, last, max_anchors=5)
             self.assertIsNotNone(out)
             loss, metrics = model.compute_loss_and_metrics(
                 out, loss_chunk_blocks=2, eval_greedy_rollout=False, checkpoint_chunks=True
