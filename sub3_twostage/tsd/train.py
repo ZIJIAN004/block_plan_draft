@@ -104,12 +104,11 @@ def target_features(target, ids: torch.Tensor, layer_ids) -> tuple[torch.Tensor,
     return aux, out.last_hidden_state[0]
 
 
-def pick_anchors(loss_mask: torch.Tensor, n: int, k: int, rng: torch.Generator | None) -> torch.Tensor:
-    """Anchors p whose N slots p..p+N-1 all predict response tokens; ``k`` random ones
-    (``rng`` given) or ``k`` evenly spaced ones."""
-    if loss_mask.numel() < n:
-        return loss_mask.new_zeros(0, dtype=torch.long)
-    ok = loss_mask.unfold(0, n, 1).all(1).nonzero().squeeze(1)
+def pick_anchors(loss_mask: torch.Tensor, k: int, rng: torch.Generator | None) -> torch.Tensor:
+    """Anchors p whose first slot predicts a response token (blocks may run past the end, as
+    they do at inference near the end of a response); ``k`` random ones (``rng`` given) or
+    ``k`` evenly spaced ones."""
+    ok = loss_mask.nonzero().squeeze(1)
     if ok.numel() <= k:
         return ok
     if rng is not None:
@@ -117,59 +116,72 @@ def pick_anchors(loss_mask: torch.Tensor, n: int, k: int, rng: torch.Generator |
     return ok[torch.linspace(0, ok.numel() - 1, k).round().long().to(ok.device)]
 
 
-def block_logits(draft: DSparkDraft, aux, ids, anchors, stage: str) -> torch.Tensor:
-    """Training-time draft logits [B, N, V]: backbone (+ teacher-forced Markov bias)."""
+def slots(ids: torch.Tensor, loss_mask: torch.Tensor, anchors: torch.Tensor, n: int):
+    """Per slot i of each block: position p+i, its reference token x_{p+i+1}, and whether it
+    predicts a response token (false past the end of the response; indices there are clamped)."""
+    last = ids.numel() - 1
+    pos = (anchors[:, None] + torch.arange(n, device=ids.device)).clamp(max=last)
+    return pos, ids[(pos + 1).clamp(max=last)], loss_mask[pos]
+
+
+def block_logits(draft: DSparkDraft, aux, ids, anchors, pos, stage: str) -> torch.Tensor:
+    """Training-time draft logits [B, N, V]: backbone (+ Markov bias of the reference token x_{p+i})."""
     with torch.set_grad_enabled(torch.is_grad_enabled() and stage != "2"):
         logits = draft.lm_head(draft.hidden(aux, ids, anchors)).float()
     if stage != "1":
-        prev = ids[anchors[:, None] + torch.arange(draft.block, device=ids.device)]   # x_{p+i}
-        logits = logits + draft.markov_head(prev).float()
+        logits = logits + draft.markov_head(ids[pos]).float()
     return logits
 
 
-def block_loss(logits: torch.Tensor, t_logits: torch.Tensor, y: torch.Tensor, gamma: float, ce_w: float, tv_w: float):
-    """CE on the reference token ``y`` [B, N] + TV to the target distribution, slot-weighted."""
+def block_loss(logits, t_logits, y, valid, gamma: float, ce_w: float, tv_w: float):
+    """CE on the reference token ``y`` [B, N] + TV to the target distribution over valid slots,
+    slot-weighted by exp(-i / gamma)."""
     tp = t_logits.float().softmax(-1)
     logp = logits.log_softmax(-1)
     ce = -logp.gather(-1, y[..., None])[..., 0]
     tv = 0.5 * (tp - logp.exp()).abs().sum(-1)
-    w = torch.exp(-torch.arange(logits.shape[1], device=logits.device) / gamma)
-    loss = ((ce_w * ce + tv_w * tv) * w).sum() / (w.sum() * logits.shape[0])
-    return loss, ce.mean().item(), tv.mean().item()
+    w = torch.exp(-torch.arange(logits.shape[1], device=logits.device) / gamma) * valid
+    loss = ((ce_w * ce + tv_w * tv) * w).sum() / w.sum().clamp_min(1e-6)
+    nv = valid.sum().clamp_min(1)
+    return loss, ((ce * valid).sum() / nv).item(), ((tv * valid).sum() / nv).item()
 
 
 @torch.no_grad()
 def evaluate(draft, target, loader, args) -> dict:
+    """Greedy drafting as at inference (the Markov head sees the drafted token), scored against
+    the target argmax on the slots that predict response tokens."""
     n = draft.block
-    offs = torch.arange(n, device="cuda")
-    s = dict(base_ok=torch.zeros(n), final_ok=torch.zeros(n), changed=torch.zeros(n), blocks=0, acc=0.0, ce=0.0, tv=0.0)
+    s = dict(base_ok=torch.zeros(n), final_ok=torch.zeros(n), changed=torch.zeros(n), slots=torch.zeros(n),
+             blocks=0, acc=0.0, ce=0.0, tv=0.0)
     for i, raw in enumerate(loader):
         if args.eval_limit and i >= args.eval_limit:
             break
         ids, mask = raw["input_ids"][0].cuda(), raw["loss_mask"][0].cuda()
-        anchors = pick_anchors(mask, n, args.max_anchors, None)
+        anchors = pick_anchors(mask, args.max_anchors, None)
         if anchors.numel() == 0:
             continue
+        pos, ref, valid = slots(ids, mask, anchors, n)
         aux, last = target_features(target, ids, draft.layer_ids)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             base = draft.lm_head(draft.hidden(aux, ids, anchors)).float()
-            t_logits = draft.lm_head(last[anchors[:, None] + offs]).float()
-            tf = block_logits(draft, aux, ids, anchors, args.stage)
-        _, ce, tv = block_loss(tf, t_logits, ids[anchors[:, None] + offs + 1], args.gamma, args.ce_weight, args.tv_weight)
+            t_logits = draft.lm_head(last[pos]).float()
+            tf = block_logits(draft, aux, ids, anchors, pos, args.stage)
+        _, ce, tv = block_loss(tf, t_logits, ref, valid, args.gamma, args.ce_weight, args.tv_weight)
         y, b_top = t_logits.argmax(-1), base.argmax(-1)
         f_top = b_top if args.stage == "1" else draft.chain(base, ids[anchors])[0]
-        b = anchors.numel()
-        s["base_ok"] += (b_top == y).float().sum(0).cpu()
-        s["final_ok"] += (f_top == y).float().sum(0).cpu()
-        s["changed"] += (f_top != b_top).float().sum(0).cpu()
-        s["acc"] += (f_top == y).long().cumprod(1).sum().item()
+        b, f_ok = anchors.numel(), (f_top == y) & valid
+        s["base_ok"] += ((b_top == y) & valid).float().sum(0).cpu()
+        s["final_ok"] += f_ok.float().sum(0).cpu()
+        s["changed"] += ((f_top != b_top) & valid).float().sum(0).cpu()
+        s["slots"] += valid.float().sum(0).cpu()
+        s["acc"] += f_ok.long().cumprod(1).sum().item()
         s["ce"] += ce * b
         s["tv"] += tv * b
         s["blocks"] += b
-    nb = max(s["blocks"], 1)
+    nb, ns = max(s["blocks"], 1), s["slots"].clamp_min(1)
     return {"accept_len": s["acc"] / nb, "ce": s["ce"] / nb, "tv": s["tv"] / nb, "blocks": s["blocks"],
-            "base_acc": (s["base_ok"] / nb).tolist(), "final_acc": (s["final_ok"] / nb).tolist(),
-            "changed": (s["changed"] / nb).tolist()}
+            "base_acc": (s["base_ok"] / ns).tolist(), "final_acc": (s["final_ok"] / ns).tolist(),
+            "changed": (s["changed"] / ns).tolist()}
 
 
 def save(draft: DSparkDraft, out: Path, state: dict) -> None:
@@ -190,7 +202,8 @@ def main() -> None:
     ap.add_argument("--layers", type=int, default=5)
     ap.add_argument("--markov-rank", type=int, default=256)
     ap.add_argument("--target-layers", default="1,9,17,25,33")
-    ap.add_argument("--max-seq-len", type=int, default=2048)
+    ap.add_argument("--max-seq-len", type=int, default=6144,
+                    help="longer prompt+response pairs get cut; 6144 is the generation's max-model-len, so none are")
     ap.add_argument("--max-anchors", type=int, default=64)
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--max-steps", type=int, default=0, help="stop after this many optimizer steps (0 = all epochs)")
@@ -249,7 +262,6 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
     log = (args.out / "metrics.jsonl").open("a", encoding="utf-8")
     anchor_rng = torch.Generator().manual_seed(args.seed + 1)
-    offs = torch.arange(args.block, device="cuda")
 
     def validate(epoch: int) -> None:
         nonlocal best
@@ -270,15 +282,15 @@ def main() -> None:
     for epoch in range(start_epoch, args.epochs):
         for i, raw in enumerate(loader):
             ids, mask = raw["input_ids"][0].cuda(), raw["loss_mask"][0].cuda()
-            anchors = pick_anchors(mask, args.block, args.max_anchors, anchor_rng)
+            anchors = pick_anchors(mask, args.max_anchors, anchor_rng)
             if anchors.numel():
+                pos, ref, valid = slots(ids, mask, anchors, args.block)
                 aux, last = target_features(target, ids, draft.layer_ids)
                 with torch.autocast("cuda", dtype=torch.bfloat16):
-                    logits = block_logits(draft, aux, ids, anchors, args.stage)
+                    logits = block_logits(draft, aux, ids, anchors, pos, args.stage)
                     with torch.no_grad():
-                        t_logits = draft.lm_head(last[anchors[:, None] + offs])
-                loss, ce, tv = block_loss(logits, t_logits, ids[anchors[:, None] + offs + 1],
-                                          args.gamma, args.ce_weight, args.tv_weight)
+                        t_logits = draft.lm_head(last[pos])
+                loss, ce, tv = block_loss(logits, t_logits, ref, valid, args.gamma, args.ce_weight, args.tv_weight)
                 (loss / args.grad_accum).backward()
                 win.append((loss.item(), ce, tv))
             if (i + 1) % args.grad_accum and i + 1 != len(loader):

@@ -9,7 +9,7 @@ import unittest
 import torch
 
 from bpd.probe.dspark import DSparkDraft
-from tsd.train import block_logits, block_loss, build, load_weights, pick_anchors, set_trainable
+from tsd.train import block_logits, block_loss, build, load_weights, pick_anchors, set_trainable, slots
 
 CFG = dict(block_size=4, mask_token_id=7, target_layer_ids=[1, 2], hidden_size=16, vocab_size=32,
            intermediate_size=32, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
@@ -17,17 +17,20 @@ CFG = dict(block_size=4, mask_token_id=7, target_layer_ids=[1, 2], hidden_size=1
 
 
 def batch():
+    """20 tokens, response predicted from position 3 to 18; the last anchor's block runs past the end."""
     torch.manual_seed(0)
     ids = torch.randint(0, 32, (20,))
-    return torch.randn(20, 32), ids, torch.tensor([5, 9, 14]), torch.randn(3, 4, 32)
+    mask = torch.zeros(20, dtype=torch.bool)
+    mask[3:19] = True
+    return torch.randn(20, 32), ids, mask, torch.tensor([5, 9, 17]), torch.randn(3, 4, 32)
 
 
 def step(draft, stage):
     params = set_trainable(draft, stage)
     opt = torch.optim.SGD(params, lr=0.1)
-    aux, ids, anchors, t_logits = batch()
-    y = ids[anchors[:, None] + torch.arange(4) + 1]
-    loss, _, _ = block_loss(block_logits(draft, aux, ids, anchors, stage), t_logits, y, 4.0, 0.1, 0.9)
+    aux, ids, mask, anchors, t_logits = batch()
+    pos, ref, valid = slots(ids, mask, anchors, 4)
+    loss, _, _ = block_loss(block_logits(draft, aux, ids, anchors, pos, stage), t_logits, ref, valid, 4.0, 0.1, 0.9)
     loss.backward()
     opt.step()
     return loss
@@ -38,15 +41,29 @@ def snapshot(draft):
 
 
 class TwoStageTest(unittest.TestCase):
-    def test_anchors_cover_only_response_slots(self):
-        mask = torch.zeros(20, dtype=torch.bool)
-        mask[3:15] = True
-        ok = pick_anchors(mask, 4, 100, None)
-        self.assertEqual(ok.tolist(), list(range(3, 12)))
-        self.assertEqual(pick_anchors(mask, 4, 3, None).tolist(), [3, 7, 11])
-        some = pick_anchors(mask, 4, 5, torch.Generator().manual_seed(0))
+    def test_anchors_and_tail_slots(self):
+        _, ids, mask, _, _ = batch()
+        ok = pick_anchors(mask, 100, None)
+        self.assertEqual(ok.tolist(), list(range(3, 19)))          # every response position, tail included
+        self.assertEqual(pick_anchors(mask, 4, None).tolist(), [3, 8, 13, 18])
+        some = pick_anchors(mask, 5, torch.Generator().manual_seed(0))
         self.assertTrue(set(some.tolist()) <= set(ok.tolist()) and len(some) == 5)
-        self.assertEqual(pick_anchors(mask[:2], 4, 5, None).numel(), 0)
+        pos, ref, valid = slots(ids, mask, torch.tensor([3, 17]), 4)
+        self.assertEqual(pos.tolist(), [[3, 4, 5, 6], [17, 18, 19, 19]])
+        self.assertEqual(valid.tolist(), [[True] * 4, [True, True, False, False]])
+        self.assertEqual(ref[0].tolist(), ids[4:8].tolist())
+        self.assertEqual(ref[1, :2].tolist(), ids[18:20].tolist())
+
+    def test_invalid_slots_carry_no_loss(self):
+        logits, t_logits = torch.randn(2, 4, 32), torch.randn(2, 4, 32)
+        y = torch.randint(0, 32, (2, 4))
+        valid = torch.tensor([[True] * 4, [True, True, False, False]])
+        loss, _, _ = block_loss(logits, t_logits, y, valid, 4.0, 0.1, 0.9)
+        logits2 = logits.clone()
+        logits2[1, 2:] += torch.randn(2, 32) * 10
+        y2 = y.clone()
+        y2[1, 2:] = 0
+        torch.testing.assert_close(loss, block_loss(logits2, t_logits, y2, valid, 4.0, 0.1, 0.9)[0])
 
     def test_stage1_leaves_markov_head_alone(self):
         d = build(CFG)
@@ -78,9 +95,11 @@ class TwoStageTest(unittest.TestCase):
 
     def test_fresh_markov_head_is_a_no_op(self):
         d = build(CFG)
-        aux, ids, anchors, _ = batch()
+        aux, ids, mask, anchors, _ = batch()
+        pos = slots(ids, mask, anchors, 4)[0]
         with torch.no_grad():
-            torch.testing.assert_close(block_logits(d, aux, ids, anchors, "1"), block_logits(d, aux, ids, anchors, "2"))
+            torch.testing.assert_close(block_logits(d, aux, ids, anchors, pos, "1"),
+                                       block_logits(d, aux, ids, anchors, pos, "2"))
 
     def test_save_load_roundtrip_and_init_from(self):
         d = build(CFG)
