@@ -13,7 +13,6 @@ MODEL="${MODEL:-/home/mr_jiang/models/Qwen3-4B}"
 VARIANT="${VARIANT:?set VARIANT=a|b|c|d|e}"
 OUT="${OUT:-runs/v_${VARIANT}}"
 export CUDA_VISIBLE_DEVICES="${GPU:?set GPU=0 or GPU=1}"
-export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 
 EXTRA_ARGS=()
 [ -n "${MAX_STEPS:-}" ] && EXTRA_ARGS+=(--max-steps "$MAX_STEPS")
