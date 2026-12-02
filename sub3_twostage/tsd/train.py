@@ -14,8 +14,9 @@ layer id k (vLLM's convention), so checkpoints load in ``bpd.probe`` and vLLM as
                backbone + Markov bias (previous token = reference token)
   joint        backbone and Markov head together on backbone + Markov bias
 
-Loss per slot i (0-based): 0.1 * CE(target dist, draft) + 0.9 * TV(target dist, draft), weighted
-by exp(-i / gamma). Validation drafts greedily (the Markov head conditions on the drafted
+Loss per slot i (0-based), as in the DSpark paper: 0.1 * CE on the response token
+x_{p+i+1} + 0.9 * TV(target distribution, draft distribution), weighted by exp(-i / gamma).
+Every run starts from random weights; only stage 2 loads the stage-1 backbone. Validation drafts greedily (the Markov head conditions on the drafted
 token) and reports, per slot, backbone and final accuracy against the target argmax, how often
 the head changes the backbone top-1, and the mean accepted length.
 
@@ -126,10 +127,11 @@ def block_logits(draft: DSparkDraft, aux, ids, anchors, stage: str) -> torch.Ten
     return logits
 
 
-def block_loss(logits: torch.Tensor, t_logits: torch.Tensor, gamma: float, ce_w: float, tv_w: float):
+def block_loss(logits: torch.Tensor, t_logits: torch.Tensor, y: torch.Tensor, gamma: float, ce_w: float, tv_w: float):
+    """CE on the reference token ``y`` [B, N] + TV to the target distribution, slot-weighted."""
     tp = t_logits.float().softmax(-1)
     logp = logits.log_softmax(-1)
-    ce = -(tp * logp).sum(-1)
+    ce = -logp.gather(-1, y[..., None])[..., 0]
     tv = 0.5 * (tp - logp.exp()).abs().sum(-1)
     w = torch.exp(-torch.arange(logits.shape[1], device=logits.device) / gamma)
     loss = ((ce_w * ce + tv_w * tv) * w).sum() / (w.sum() * logits.shape[0])
@@ -153,7 +155,7 @@ def evaluate(draft, target, loader, args) -> dict:
             base = draft.lm_head(draft.hidden(aux, ids, anchors)).float()
             t_logits = draft.lm_head(last[anchors[:, None] + offs]).float()
             tf = block_logits(draft, aux, ids, anchors, args.stage)
-        _, ce, tv = block_loss(tf, t_logits, args.gamma, args.ce_weight, args.tv_weight)
+        _, ce, tv = block_loss(tf, t_logits, ids[anchors[:, None] + offs + 1], args.gamma, args.ce_weight, args.tv_weight)
         y, b_top = t_logits.argmax(-1), base.argmax(-1)
         f_top = b_top if args.stage == "1" else draft.chain(base, ids[anchors])[0]
         b = anchors.numel()
@@ -275,7 +277,8 @@ def main() -> None:
                     logits = block_logits(draft, aux, ids, anchors, args.stage)
                     with torch.no_grad():
                         t_logits = draft.lm_head(last[anchors[:, None] + offs])
-                loss, ce, tv = block_loss(logits, t_logits, args.gamma, args.ce_weight, args.tv_weight)
+                loss, ce, tv = block_loss(logits, t_logits, ids[anchors[:, None] + offs + 1],
+                                          args.gamma, args.ce_weight, args.tv_weight)
                 (loss / args.grad_accum).backward()
                 win.append((loss.item(), ce, tv))
             if (i + 1) % args.grad_accum and i + 1 != len(loader):

@@ -26,7 +26,8 @@ def step(draft, stage):
     params = set_trainable(draft, stage)
     opt = torch.optim.SGD(params, lr=0.1)
     aux, ids, anchors, t_logits = batch()
-    loss, _, _ = block_loss(block_logits(draft, aux, ids, anchors, stage), t_logits, 4.0, 0.1, 0.9)
+    y = ids[anchors[:, None] + torch.arange(4) + 1]
+    loss, _, _ = block_loss(block_logits(draft, aux, ids, anchors, stage), t_logits, y, 4.0, 0.1, 0.9)
     loss.backward()
     opt.step()
     return loss
