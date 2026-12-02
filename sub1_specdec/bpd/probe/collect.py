@@ -76,8 +76,9 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--stride", type=int, default=1, help="anchor every k-th response position")
     ap.add_argument("--chunk", type=int, default=64, help="blocks per draft forward")
-    ap.add_argument("--aux-offset", type=int, default=0,
-                    help="target feature k is hidden_states[k + offset] (0: output of decoder layer k)")
+    ap.add_argument("--aux-offset", type=int, default=1,
+                    help="target feature k is HF hidden_states[k + offset]; 1 = output of 0-based decoder layer k "
+                         "(vLLM's convention; also the better of 0/1 on a 20-record check)")
     ap.add_argument("--gate", default="0,0.05,0.1,0.2,0.3,0.5,0.7,0.9,2")
     args = ap.parse_args()
 

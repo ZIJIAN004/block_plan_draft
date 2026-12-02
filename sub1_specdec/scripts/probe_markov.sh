@@ -26,5 +26,5 @@ done
 
 "$PY_BIN" -m bpd.probe.collect --target "$TARGET" --draft "$DRAFT" \
     --responses data/responses/val.jsonl --out "runs/probe/$RUN.npz" --limit "${LIMIT:-0}" \
-    --stride "${STRIDE:-1}" --aux-offset "${AUX_OFFSET:-0}"
+    --stride "${STRIDE:-1}" --aux-offset "${AUX_OFFSET:-1}"
 "$PY_BIN" -m bpd.probe.report "runs/probe/$RUN.npz" --tokenizer "$TARGET" | tee "runs/probe/$RUN.md"

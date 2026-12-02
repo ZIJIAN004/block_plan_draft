@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 MARGIN_BINS = [0, 0.1, 0.3, 0.6, 0.9, 1.0001]
-RANK_BINS = [(1, 1), (2, 3), (4, 15), (16, 255), (256, 10**9)]
+RANK_BINS = [(2, 2), (3, 4), (5, 16), (17, 256), (257, 10**9)]       # 1-based rank in the base distribution
 
 
 def pct(a) -> str:
@@ -83,11 +83,11 @@ def main() -> None:
     rows = [(str(i + 1), reached & (slot == i)) for i in range(n)] + [("all", reached)]
 
     print("## 1. Does the head change the base top-1 (reached slots)\n")
-    rank_cols = [f"changed: base rank {a}-{b}" if b < 10**9 else f"changed: base rank >={a}" for a, b in RANK_BINS]
+    rank_cols = [(f"changed: base #{a}" if a == b else f"changed: base #{a}-{b}") if b < 10**9 else f"changed: base #>={a}" for a, b in RANK_BINS]
     print("| slot | n | changed % | unchanged: base p1 | unchanged: final p1 | " + " | ".join(rank_cols) + " |")
     print("|---" * (5 + len(RANK_BINS)) + "|")
     for name, m in rows:
-        un, r = m & ~changed, d["b_rank_f"][m & changed]
+        un, r = m & ~changed, d["b_rank_f"][m & changed] + 1
         print(f"| {name} | {int(m.sum())} | {pct(changed[m])} | {d['b_p1'][un].astype(np.float32).mean():.3f} | "
               f"{d['f_p1'][un].astype(np.float32).mean():.3f} | "
               + " | ".join(pct((r >= a) & (r <= b)) for a, b in RANK_BINS) + " |")
