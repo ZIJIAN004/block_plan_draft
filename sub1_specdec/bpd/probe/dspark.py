@@ -73,14 +73,28 @@ class DSparkDraft(nn.Module):
             raise ValueError(f"checkpoint mismatch: missing={missing} unexpected={unexpected}")
         return model.to(device=device, dtype=dtype).eval()
 
+    def save(self, path: str | Path, dtype=torch.bfloat16) -> None:
+        """Write ``config.json`` + ``model.safetensors`` in the layout ``load`` (and vLLM) reads."""
+        from safetensors.torch import save_file
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        state = {k: v.detach().to("cpu", dtype).contiguous() for k, v in self.state_dict().items()}
+        save_file(state, str(path / "model.safetensors"))
+        (path / "config.json").write_text(json.dumps(self.cfg, indent=2, default=str) + "\n")
+
     @torch.no_grad()
     def base_logits(self, aux: torch.Tensor, ids: torch.Tensor, anchors: torch.Tensor) -> torch.Tensor:
         """aux [T, L*H] target features, ids [T], anchors [B] -> base logits [B, N, V] (float32)."""
+        return self.lm_head(self.hidden(aux, ids, anchors)).float()
+
+    def hidden(self, aux: torch.Tensor, ids: torch.Tensor, anchors: torch.Tensor) -> torch.Tensor:
+        """Final-norm block hidden states [B, N, H] (differentiable)."""
         n, b = self.block, anchors.numel()
         n_ctx = int(anchors.max())
         ctx = self.hidden_norm(self.fc(aux[:n_ctx])).unsqueeze(0)
-        x = self.embed_tokens(torch.full((b, n), self.mask_id, device=ids.device))
-        x[:, 0] = self.embed_tokens(ids[anchors])
+        tok = torch.full((b, n), self.mask_id, device=ids.device)
+        tok[:, 0] = ids[anchors]
+        x = self.embed_tokens(tok)
         q_pos = (anchors[:, None] + torch.arange(n, device=ids.device)).reshape(1, -1)
         k_pos = torch.cat([torch.arange(n_ctx, device=ids.device)[None], q_pos], dim=1)
         cos_q, sin_q = self.rope(q_pos, x.dtype)
@@ -89,7 +103,7 @@ class DSparkDraft(nn.Module):
         x = x.reshape(1, b * n, -1)
         for layer in self.layers:
             x = layer(x, ctx, cos_q, sin_q, cos_k, sin_k, mask)
-        return self.lm_head(self.norm(x)).float().view(b, n, -1)
+        return self.norm(x).view(b, n, -1)
 
     @torch.no_grad()
     def chain(self, base: torch.Tensor, anchor_tok: torch.Tensor, gate: torch.Tensor | None = None):
