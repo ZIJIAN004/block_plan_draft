@@ -13,6 +13,8 @@ change the accepted length. Base = backbone argmax, final = after the Markov hea
 3. accepted length when the head is applied only below a base-margin threshold
 4. change / fix / break rates by base margin, previous slot's base margin, token class of the
    reference token (needs --tokenizer), language and task
+5. the full chain: accepted-length histogram, rank and class of the reference token where it
+   stops, a per-slot top-k bound, and mean accepted length by anchor offset, language and task
 """
 
 from __future__ import annotations
@@ -132,6 +134,85 @@ def main() -> None:
             net = float(np.mean(~bo & fo) - np.mean(bo & ~fo))
             print(f"| {name} | {int(m.sum())} | {pct(changed[m])} | {pct(~bo & fo)} | {pct(bo & ~fo)} | "
                   f"{100 * net:+.1f} | {pct(bo)} | {pct(fo)} |")
+
+    stop_report(d, meta, n, groups.get("reference token class"))
+
+
+def rank_bucket_cols(r: np.ndarray) -> str:
+    """r: 1-based ranks -> percentages per STOP_RANK_BINS."""
+    return " | ".join(pct((r >= a) & (r <= b)) for a, b in STOP_RANK_BINS)
+
+
+STOP_RANK_BINS = [(1, 1), (2, 2), (3, 4), (5, 8), (9, 32), (33, 10**9)]
+POS_BINS = [0, 16, 64, 256, 10**9]
+
+
+def stop_report(d: dict, meta: dict, n: int, cls_names) -> None:
+    """Section 5: accepted length of the full DSpark chain and the slot where it stops."""
+    y, f_ok = d["y"], d["f_top"] == d["y"]
+    acc = np.cumprod(f_ok, 1).sum(1)                         # accepted draft tokens per block (0..n)
+    rows = np.arange(len(y))
+    stopped = acc < n
+    s = np.minimum(acc, n - 1)                               # slot index of the first miss
+
+    print("\n## 5. Where the DSpark chain stops\n")
+    print(f"mean accepted draft tokens {acc.mean():.3f} (+1 bonus token = {acc.mean() + 1:.3f} per verify)\n")
+    print("| accepted | " + " | ".join(str(k) for k in range(n + 1)) + " |")
+    print("|---" * (n + 2) + "|")
+    print("| blocks % | " + " | ".join(pct(acc == k) for k in range(n + 1)) + " |")
+
+    print("\n### rank of the reference token at the stop slot (1-based; final = with Markov head)\n")
+    print("| distribution | n | " + " | ".join(f"#{a}" if a == b else (f"#{a}-{b}" if b < 10**9 else f"#>={a}")
+                                         for a, b in STOP_RANK_BINS) + " |")
+    print("|---" * (2 + len(STOP_RANK_BINS)) + "|")
+    for key, name in (("f_rank_y", "final"), ("b_rank_y", "base")):
+        r = d[key][rows, s][stopped].astype(np.int64) + 1
+        print(f"| {name} | {int(stopped.sum())} | {rank_bucket_cols(r)} |")
+
+    print("\n### accepted length if every slot accepted the reference token at final rank <= k\n")
+    print("Approximate: after a slot where the reference is not top-1, the next slot's ranks were "
+          "computed with the chain's own (wrong) previous token, so this underestimates a real tree.\n")
+    print("| k | mean accepted | blocks reaching all slots % |")
+    print("|---|---|---|")
+    for k in (1, 2, 4, 8):
+        a = np.cumprod(d["f_rank_y"] < k, 1).sum(1)
+        print(f"| {k} | {a.mean():.3f} | {pct(a == n)} |")
+
+    if cls_names is not None:
+        cls, names = cls_names
+        print("\n### class of the reference token at the stop slot vs all reached slots\n")
+        reached = np.concatenate([np.ones((len(y), 1), bool), np.cumprod(f_ok, 1)[:, :-1].astype(bool)], 1)
+        c_stop = cls[rows, s][stopped]
+        print("| class | share of stops % | share of reached slots % | miss rate when reached % |")
+        print("|---|---|---|---|")
+        for k, name in enumerate(names):
+            m = reached & (cls == k)
+            if not m.any():
+                continue
+            print(f"| {name} | {pct(c_stop == k)} | {pct(cls[reached] == k)} | {pct(~f_ok[m])} |")
+
+    recs = meta["records"]
+    rec = d["rec"]
+    pos = d["pos"].astype(np.int64)
+    last = np.zeros(int(rec.max()) + 1, dtype=np.int64)
+    np.maximum.at(last, rec, pos)
+    to_end = last[rec] - pos                                  # anchors before the last consistent anchor
+    by: dict[str, tuple[np.ndarray, list[str]]] = {
+        "anchor offset in response": (bucket(pos, POS_BINS), ["0-15", "16-63", "64-255", ">=256"]),
+        "anchor distance to the last anchor of its response": (bucket(to_end, POS_BINS),
+                                                               ["0-15", "16-63", "64-255", ">=256"]),
+    }
+    for key in ("lang", "task"):
+        vals = sorted({r[key] for r in recs})
+        by[key] = (np.array([vals.index(r[key]) for r in recs])[rec], vals)
+    for title, (g, names) in by.items():
+        print(f"\n### mean accepted length by {title}\n")
+        print("| value | blocks | mean accepted | accepted 0 % | accepted all % |")
+        print("|---|---|---|---|---|")
+        for k, name in enumerate(names):
+            m = g == k
+            if m.any():
+                print(f"| {name} | {int(m.sum())} | {acc[m].mean():.3f} | {pct(acc[m] == 0)} | {pct(acc[m] == n)} |")
 
 
 if __name__ == "__main__":
