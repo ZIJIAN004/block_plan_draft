@@ -8,7 +8,13 @@ Run every command below from this folder.
 |---|---|---|---|
 | `1` | backbone | backbone logits | fresh |
 | `2` | Markov head | backbone + Markov bias | backbone of `runs/stage1/best`, frozen |
+| `ft` | backbone + Markov head | backbone + Markov bias | all of `runs/stage2/best` |
 | `joint` | backbone + Markov head | backbone + Markov bias | fresh |
+
+Stages 1, 2 and ft each run until validation accepted length plateaus (the learning rate is
+halved after 2 validations without gain, and the run stops at the plateau after the third
+cut); ft starts at the learning rate stage 1 ended with. Joint then runs exactly as many
+updates as 1 + 2 + ft took together. Each run writes the updates it took to `done.json`.
 
 Model and loss details are in the docstring of `tsd/train.py`. The model class is
 `sub1_specdec/bpd/probe/dspark.py`; data are the generated responses in
@@ -17,13 +23,12 @@ Model and loss details are in the docstring of `tsd/train.py`. The model class i
 ## Run
 
 ```bash
-GPU=1 MAX_STEPS=20 EVAL_LIMIT=5 RUNS=runs/smoke bash scripts/train.sh   # smoke
-GPU=1 bash scripts/train.sh                                              # stage 1, stage 2, joint
+GPU=1 MAX_STEPS=20 EVAL_LIMIT=5 EXTRA="--eval-every 10" RUNS=runs/smoke bash scripts/train.sh   # smoke
+GPU=1 RUNS=runs/v2 bash scripts/train.sh                                 # 1, 2, ft, joint
 PYTHONPATH=.:../sub1_specdec python -m unittest tests.test_twostage      # CPU tests
 ```
 
-Joint training runs `EPOCHS1 + EPOCHS2` epochs (default 3 + 1), the same number of updates as
-the two stages together. Probe a trained drafter:
+Probe a trained drafter:
 
 ```bash
 cd ../sub1_specdec && GPU=0 LIMIT=20 RUN=stage2 DRAFT=../sub3_twostage/runs/stage2/best bash scripts/probe_markov.sh

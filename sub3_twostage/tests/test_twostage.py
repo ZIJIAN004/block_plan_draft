@@ -9,7 +9,7 @@ import unittest
 import torch
 
 from bpd.probe.dspark import DSparkDraft
-from tsd.train import block_logits, block_loss, build, load_weights, pick_anchors, set_trainable, slots
+from tsd.train import LRControl, block_logits, block_loss, build, load_weights, pick_anchors, set_trainable, slots
 
 CFG = dict(block_size=4, mask_token_id=7, target_layer_ids=[1, 2], hidden_size=16, vocab_size=32,
            intermediate_size=32, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
@@ -85,13 +85,33 @@ class TwoStageTest(unittest.TestCase):
             if not k.startswith("markov_head."):
                 self.assertTrue(torch.equal(before[k], after[k]), k)
 
-    def test_joint_trains_both(self):
-        d = build(CFG)
-        before = snapshot(d)
-        step(d, "joint")
-        after = snapshot(d)
-        for k in ("fc.weight", "markov_head.markov_w2.weight"):
-            self.assertFalse(torch.equal(before[k], after[k]), k)
+    def test_joint_and_ft_train_both(self):
+        for stage in ("joint", "ft"):
+            d = build(CFG)
+            before = snapshot(d)
+            step(d, stage)
+            after = snapshot(d)
+            for k in ("fc.weight", "markov_head.markov_w2.weight"):
+                self.assertFalse(torch.equal(before[k], after[k]), (stage, k))
+            for k in ("embed_tokens.weight", "lm_head.weight"):
+                self.assertTrue(torch.equal(before[k], after[k]), (stage, k))
+
+    def test_lr_control_plateau(self):
+        c = LRControl(warmup=4, patience=2, min_delta=0.01, decay=0.5, max_decays=1)
+        self.assertEqual([c.factor(s) for s in range(5)], [0.25, 0.5, 0.75, 1.0, 1.0])
+        for m in (0.5, 0.6, 0.605):          # gain, gain, too small
+            c.observe(m)
+        self.assertEqual((c.scale, c.decays, c.stop), (1.0, 0, False))
+        c.observe(0.59)                      # second miss: first cut
+        self.assertEqual((c.scale, c.decays, c.stop), (0.5, 1, False))
+        c.observe(0.62)                      # gain resets the count
+        c.observe(0.62)
+        self.assertFalse(c.stop)
+        c.observe(0.62)                      # plateau after the last allowed cut: stop
+        self.assertEqual((c.scale, c.stop), (0.5, True))
+        c2 = LRControl(4, 2, 0.01, 0.5, 1)
+        c2.load_state_dict(c.state_dict())
+        self.assertEqual(c2.state_dict(), c.state_dict())
 
     def test_fresh_markov_head_is_a_no_op(self):
         d = build(CFG)
@@ -117,6 +137,11 @@ class TwoStageTest(unittest.TestCase):
                 if not k.startswith(("embed_tokens.", "lm_head.")):
                     torch.testing.assert_close(fresh.state_dict()[k], v)
             self.assertEqual(float(fresh.markov_head.markov_w2.weight.abs().sum()), 0.0)
+            ft = build(CFG)                  # ft starts from everything, Markov head included
+            load_weights(ft, t, markov=True)
+            for k, v in d.state_dict().items():
+                if not k.startswith(("embed_tokens.", "lm_head.")):
+                    torch.testing.assert_close(ft.state_dict()[k], v)
 
 
 if __name__ == "__main__":
