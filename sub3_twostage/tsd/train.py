@@ -18,9 +18,10 @@ layer id k (vLLM's convention), so checkpoints load in ``bpd.probe`` and vLLM as
 
 Loss per slot i (0-based), as in the DSpark paper: 0.1 * CE on the response token
 x_{p+i+1} + 0.9 * TV(target distribution, draft distribution), weighted by exp(-i / gamma).
-Stages 1 and joint start from random weights. Validation drafts greedily (the Markov head
-conditions on the drafted token) and reports, per slot, backbone and final accuracy against the
-target argmax, how often the head changes the backbone top-1, and the mean accepted length.
+Stages 1 and joint start from random weights. Validation reports the mean accepted length of
+greedy drafting (the Markov head conditions on the drafted token) and, per slot, backbone and
+final accuracy against the target argmax with the head given the correct previous token, the
+slots it fixes and breaks, and how often it changes the backbone top-1.
 
 Learning rate: linear warmup, then constant; after ``--patience`` validations without a gain of
 ``--min-delta`` in accepted length it is multiplied by ``--lr-decay``. Without --max-steps the run
@@ -157,11 +158,13 @@ def block_loss(logits, t_logits, y, valid, gamma: float, ce_w: float, tv_w: floa
 
 @torch.no_grad()
 def evaluate(draft, target, loader, args) -> dict:
-    """Greedy drafting as at inference (the Markov head sees the drafted token), scored against
-    the target argmax on the slots that predict response tokens."""
+    """Scored against the target argmax on the slots that predict response tokens. The accepted
+    length drafts greedily as at inference (the Markov head sees the drafted token). The per-slot
+    accuracies give the Markov head the correct previous token instead, i.e. its input inside an
+    accepted prefix: backbone, backbone + head, wrong -> right (fixed), right -> wrong (broken)."""
     n = draft.block
-    s = dict(base_ok=torch.zeros(n), final_ok=torch.zeros(n), changed=torch.zeros(n), slots=torch.zeros(n),
-             blocks=0, acc=0.0, ce=0.0, tv=0.0)
+    s = dict(base_ok=torch.zeros(n), final_ok=torch.zeros(n), fixed=torch.zeros(n), broken=torch.zeros(n),
+             changed=torch.zeros(n), slots=torch.zeros(n), blocks=0, acc=0.0, ce=0.0, tv=0.0)
     for i, raw in enumerate(loader):
         if args.eval_limit and i >= args.eval_limit:
             break
@@ -177,19 +180,29 @@ def evaluate(draft, target, loader, args) -> dict:
             tf = block_logits(draft, aux, ids, anchors, pos, args.stage)
         _, ce, tv = block_loss(tf, t_logits, ref, valid, args.gamma, args.ce_weight, args.tv_weight)
         y, b_top = t_logits.argmax(-1), base.argmax(-1)
-        f_top = b_top if args.stage == "1" else draft.chain(base, ids[anchors])[0]
-        b, f_ok = anchors.numel(), (f_top == y) & valid
-        s["base_ok"] += ((b_top == y) & valid).float().sum(0).cpu()
-        s["final_ok"] += f_ok.float().sum(0).cpu()
-        s["changed"] += ((f_top != b_top) & valid).float().sum(0).cpu()
+        b = anchors.numel()
+        if args.stage == "1":
+            f_top = tf_top = b_top
+        else:
+            f_top = draft.chain(base, ids[anchors])[0]
+            prev = torch.cat([ids[anchors][:, None], y[:, :-1]], 1)     # the correct previous tokens
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                tf_top = (base + draft.markov_head(prev).float()).argmax(-1)
+        b_ok, tf_ok = (b_top == y) & valid, (tf_top == y) & valid
+        s["base_ok"] += b_ok.float().sum(0).cpu()
+        s["final_ok"] += tf_ok.float().sum(0).cpu()
+        s["fixed"] += (~b_ok & tf_ok).float().sum(0).cpu()
+        s["broken"] += (b_ok & ~tf_ok & valid).float().sum(0).cpu()
+        s["changed"] += ((tf_top != b_top) & valid).float().sum(0).cpu()
         s["slots"] += valid.float().sum(0).cpu()
-        s["acc"] += f_ok.long().cumprod(1).sum().item()
+        s["acc"] += ((f_top == y) & valid).long().cumprod(1).sum().item()
         s["ce"] += ce * b
         s["tv"] += tv * b
         s["blocks"] += b
     nb, ns = max(s["blocks"], 1), s["slots"].clamp_min(1)
     return {"accept_len": s["acc"] / nb, "ce": s["ce"] / nb, "tv": s["tv"] / nb, "blocks": s["blocks"],
             "base_acc": (s["base_ok"] / ns).tolist(), "final_acc": (s["final_ok"] / ns).tolist(),
+            "fixed": (s["fixed"] / ns).tolist(), "broken": (s["broken"] / ns).tolist(),
             "changed": (s["changed"] / ns).tolist()}
 
 
@@ -339,6 +352,8 @@ def main() -> None:
               f"next_lr={m['lr']:.2e} decays={ctl.decays} stop={ctl.stop}\n"
               f"  base_acc  {' '.join(f'{v:.3f}' for v in m['base_acc'])}\n"
               f"  final_acc {' '.join(f'{v:.3f}' for v in m['final_acc'])}\n"
+              f"  fixed     {' '.join(f'{v:.3f}' for v in m['fixed'])}\n"
+              f"  broken    {' '.join(f'{v:.3f}' for v in m['broken'])}\n"
               f"  changed   {' '.join(f'{v:.3f}' for v in m['changed'])}", flush=True)
         log.write(json.dumps({"type": "val", "epoch": epoch, "step": step, **m}) + "\n")
         log.flush()
