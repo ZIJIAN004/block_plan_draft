@@ -11,6 +11,8 @@
 #
 # MAX_STEPS fixes the updates of every stage (smoke); JOINT_STEPS overrides the joint budget.
 # Extra train arguments: EXTRA="--max-anchors 32". Resume a stage: RESUME_<stage>=<run>/last.
+# TRACKER=swanlab mirrors each stage's metrics.jsonl to SwanLab with tsd/swan_follow.py, run by
+# SWAN_PY (an env that has swanlab; the training env does not need it); SWAN_MODE=offline to keep it local.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source ../sub1_specdec/scripts/wsl_keepalive.sh
@@ -48,6 +50,16 @@ for stage in ${STAGES:-1 2 ft joint}; do
     mkdir -p "$out"
     "$PY_BIN" -m tsd.train --stage "$stage" --target "$TARGET" \
         --train "$DATA/train.jsonl" --val "$DATA/val.jsonl" --out "$out" \
-        "${init[@]}" "${extra[@]}" 2>&1 | tee -a "$out/train.log"
+        "${init[@]}" "${extra[@]}" > >(tee -a "$out/train.log") 2>&1 &
+    trainer=$!
+    follower=""
+    if [ "${TRACKER:-none}" = swanlab ]; then
+        "${SWAN_PY:-/home/mr_jiang/miniforge3/envs/minicpm_ocr/bin/python}" tsd/swan_follow.py \
+            --metrics "$out/metrics.jsonl" --name "$(basename "$RUNS")_stage$stage" --pid "$trainer" \
+            --project "${SWAN_PROJECT:-block-plan-draft}" --mode "${SWAN_MODE:-online}" >> "$out/swan_follow.log" 2>&1 &
+        follower=$!
+    fi
+    wait "$trainer" || true
+    [ -n "$follower" ] && { wait "$follower" || echo "swan_follow for stage $stage failed, see $out/swan_follow.log" >&2; }
     [ -f "$out/done.json" ] || { echo "stage $stage did not finish" >&2; exit 1; }
 done

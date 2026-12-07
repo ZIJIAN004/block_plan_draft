@@ -343,6 +343,10 @@ def main() -> None:
     ap.add_argument("--eval-limit", type=int, default=100, help="validation records (0 = all)")
     ap.add_argument("--log-every", type=int, default=10)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--mem-fraction", type=float, default=0.97,
+                    help="cap on this process's share of GPU memory: past it allocations raise OOM instead of "
+                         "spilling into system memory, which the Windows/WSL driver does silently and slowly "
+                         "(0 = no cap)")
     ap.add_argument("--gate-weight", type=float, default=1.0, help="gate stage: weight of the gate BCE")
     ap.add_argument("--gate-taus", default="0,0.2,0.3,0.4,0.5,0.6,0.7,0.8,2",
                     help="gate stage: thresholds scored at validation (0 = head always on, 2 = never)")
@@ -353,6 +357,8 @@ def main() -> None:
     from transformers import AutoModelForCausalLM, AutoTokenizer
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if args.mem_fraction > 0:
+        torch.cuda.set_per_process_memory_fraction(args.mem_fraction)
     tok = AutoTokenizer.from_pretrained(args.target)
     target = AutoModelForCausalLM.from_pretrained(args.target, dtype=torch.bfloat16,
                                                   attn_implementation="sdpa").cuda().eval()
@@ -475,7 +481,9 @@ def main() -> None:
                       f"{time.time() - t0:.0f}s mem={torch.cuda.max_memory_allocated() / 2**30:.1f}GB", flush=True)
                 log.write(json.dumps({"type": "train", "epoch": epoch, "step": step, "loss": l, "ce": c, "tv": t,
                                       "gate_bce": gl, "gnorm": gnorm, "gnorm_bb": g_bb, "gnorm_mk": g_mk,
-                                      "gnorm_gt": g_gt, "lr": lr, "sec": time.time() - t0}) + "\n")
+                                      "gnorm_gt": g_gt, "lr": lr, "sec": time.time() - t0,
+                                      "mem_gb": torch.cuda.max_memory_allocated() / 2**30}) + "\n")
+                log.flush()
                 win = []
             if step % args.eval_every == 0:
                 validate(epoch)
