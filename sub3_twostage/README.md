@@ -10,6 +10,7 @@ Run every command below from this folder.
 | `2` | Markov head | backbone + Markov bias | backbone of `runs/stage1/best`, frozen |
 | `ft` | backbone + Markov head | backbone + Markov bias | all of `runs/stage2/best` |
 | `joint` | backbone + Markov head | backbone + Markov bias | fresh |
+| `gate` | Markov head + gate | backbone + Markov bias on slots whose backbone top-1 is wrong; gate BCE on all slots | backbone of `--init-from` (e.g. a released drafter), frozen |
 
 Stages 1, 2 and ft each run until validation accepted length plateaus (the learning rate is
 halved after 2 validations without gain, and the run stops at the plateau after the third

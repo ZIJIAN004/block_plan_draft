@@ -9,7 +9,8 @@ import unittest
 import torch
 
 from bpd.probe.dspark import DSparkDraft
-from tsd.train import LRControl, block_logits, block_loss, build, load_weights, pick_anchors, set_trainable, slots
+from tsd.train import (Gate, LRControl, block_logits, block_loss, build, gate_loss, load_weights, pick_anchors,
+                       set_trainable, slots)
 
 CFG = dict(block_size=4, mask_token_id=7, target_layer_ids=[1, 2], hidden_size=16, vocab_size=32,
            intermediate_size=32, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
@@ -30,7 +31,7 @@ def step(draft, stage):
     opt = torch.optim.SGD(params, lr=0.1)
     aux, ids, mask, anchors, t_logits = batch()
     pos, ref, valid = slots(ids, mask, anchors, 4)
-    loss, _, _ = block_loss(block_logits(draft, aux, ids, anchors, pos, stage), t_logits, ref, valid, 4.0, 0.1, 0.9)
+    loss, _, _ = block_loss(block_logits(draft, aux, ids, anchors, pos, stage)[0], t_logits, ref, valid, 4.0, 0.1, 0.9)
     loss.backward()
     opt.step()
     return loss
@@ -118,8 +119,44 @@ class TwoStageTest(unittest.TestCase):
         aux, ids, mask, anchors, _ = batch()
         pos = slots(ids, mask, anchors, 4)[0]
         with torch.no_grad():
-            torch.testing.assert_close(block_logits(d, aux, ids, anchors, pos, "1"),
-                                       block_logits(d, aux, ids, anchors, pos, "2"))
+            torch.testing.assert_close(block_logits(d, aux, ids, anchors, pos, "1")[0],
+                                       block_logits(d, aux, ids, anchors, pos, "2")[0])
+
+    def test_gate_stage(self):
+        d = build(CFG)
+        gate = Gate(16)
+        before, g_before = snapshot(d), {k: v.clone() for k, v in gate.state_dict().items()}
+        params = set_trainable(d, "gate") + list(gate.parameters())
+        aux, ids, mask, anchors, t_logits = batch()
+        pos, ref, valid = slots(ids, mask, anchors, 4)
+        logits, base, h = block_logits(d, aux, ids, anchors, pos, "gate")
+        self.assertFalse(base.requires_grad or h.requires_grad)
+        wrong = valid & (base.argmax(-1) != t_logits.argmax(-1))
+        loss = block_loss(logits, t_logits, ref, wrong, 4.0, 0.1, 0.9)[0] + gate_loss(gate(h), wrong, valid)
+        loss.backward()
+        torch.optim.SGD(params, lr=0.1).step()
+        after = snapshot(d)
+        self.assertFalse(torch.equal(before["markov_head.markov_w2.weight"], after["markov_head.markov_w2.weight"]))
+        for k in before:
+            if not k.startswith("markov_head."):
+                self.assertTrue(torch.equal(before[k], after[k]), k)
+        self.assertFalse(torch.equal(g_before["proj.bias"], gate.proj.bias))
+        # the head loss ignores slots where the backbone is already right
+        right = valid & ~wrong
+        l1 = block_loss(logits, t_logits, ref, wrong, 4.0, 0.1, 0.9)[0]
+        logits2 = logits.detach().clone()
+        logits2[right] += torch.randn(int(right.sum()), 32) * 10
+        torch.testing.assert_close(l1.detach(), block_loss(logits2, t_logits, ref, wrong, 4.0, 0.1, 0.9)[0])
+
+    def test_load_ignores_released_confidence_head(self):
+        from safetensors.torch import save_file
+        d = build(CFG)
+        with tempfile.TemporaryDirectory() as t:
+            d.save(t, dtype=torch.float32)
+            state = {k: v.contiguous() for k, v in d.state_dict().items()}
+            state["confidence_head.proj.weight"] = torch.zeros(1, 24)
+            save_file(state, f"{t}/model.safetensors")
+            load_weights(build(CFG), t, markov=False)
 
     def test_save_load_roundtrip_and_init_from(self):
         d = build(CFG)
