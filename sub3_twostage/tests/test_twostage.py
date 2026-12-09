@@ -9,8 +9,8 @@ import unittest
 import torch
 
 from bpd.probe.dspark import DSparkDraft
-from tsd.train import (Gate, LRControl, block_logits, block_loss, build, gate_loss, load_weights, pick_anchors,
-                       set_trainable, slots)
+from tsd.train import (Gate, LRControl, accepted, block_logits, block_loss, build, gate_input, gate_loss,
+                       gate_targets, load_weights, pick_anchors, set_trainable, slots, teacher_forced_top)
 
 CFG = dict(block_size=4, mask_token_id=7, target_layer_ids=[1, 2], hidden_size=16, vocab_size=32,
            intermediate_size=32, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
@@ -124,15 +124,23 @@ class TwoStageTest(unittest.TestCase):
 
     def test_gate_stage(self):
         d = build(CFG)
-        gate = Gate(16)
+        gate = Gate(16, 8)
         before, g_before = snapshot(d), {k: v.clone() for k, v in gate.state_dict().items()}
         params = set_trainable(d, "gate") + list(gate.parameters())
         aux, ids, mask, anchors, t_logits = batch()
         pos, ref, valid = slots(ids, mask, anchors, 4)
         logits, base, h = block_logits(d, aux, ids, anchors, pos, "gate")
         self.assertFalse(base.requires_grad or h.requires_grad)
-        wrong = valid & (base.argmax(-1) != t_logits.argmax(-1))
-        loss = block_loss(logits, t_logits, ref, wrong, 4.0, 0.1, 0.9)[0] + gate_loss(gate(h), wrong, valid)
+        feat = gate_input(d, ids[pos])
+        self.assertEqual(tuple(feat.shape), (3, 4, 8))
+        self.assertFalse(feat.requires_grad)
+        y, b_top = t_logits.argmax(-1), base.argmax(-1)
+        wrong = valid & (b_top != y)
+        decisive, fixes = gate_targets(b_top, logits.detach().argmax(-1), y, valid)
+        # a fresh head adds nothing, so no slot is decisive yet and the gate loss is zero
+        self.assertFalse(decisive.any())
+        self.assertEqual(float(gate_loss(gate(h, feat), fixes, decisive)), 0.0)
+        loss = block_loss(logits, t_logits, ref, wrong, 4.0, 0.1, 0.9)[0] + gate_loss(gate(h, feat), fixes, valid)
         loss.backward()
         torch.optim.SGD(params, lr=0.1).step()
         after = snapshot(d)
@@ -147,6 +155,39 @@ class TwoStageTest(unittest.TestCase):
         logits2 = logits.detach().clone()
         logits2[right] += torch.randn(int(right.sum()), 32) * 10
         torch.testing.assert_close(l1.detach(), block_loss(logits2, t_logits, ref, wrong, 4.0, 0.1, 0.9)[0])
+
+    def test_gate_targets_fix_vs_break(self):
+        y = torch.tensor([[1, 2, 3, 4, 5]])
+        base = torch.tensor([[1, 0, 3, 0, 0]])
+        head = torch.tensor([[1, 2, 0, 9, 5]])
+        valid = torch.tensor([[True, True, True, True, False]])
+        decisive, fixes = gate_targets(base, head, y, valid)
+        # both right / fixed / broken / both wrong / past the end
+        self.assertEqual(decisive.tolist(), [[False, True, True, False, False]])
+        self.assertEqual(fixes[decisive].tolist(), [True, False])
+        logit = torch.randn(1, 5)
+        l1 = gate_loss(logit, fixes, decisive)
+        logit2 = logit.clone()
+        logit2[~decisive] += 5.0
+        torch.testing.assert_close(l1, gate_loss(logit2, fixes, decisive))
+
+    def test_teacher_forced_accept_matches_greedy_chain(self):
+        d = build(CFG)
+        torch.nn.init.normal_(d.markov_head.markov_w2.weight, std=1.0)
+        aux, ids, mask, anchors, _ = batch()
+        pos, _, valid = slots(ids, mask, anchors, 4)
+        with torch.no_grad():
+            base = block_logits(d, aux, ids, anchors, pos, "1")[1]
+            for g in (None, torch.rand(3, 4) > 0.5):
+                chain_top = d.chain(base, ids[anchors], gate=g)[0]
+                y = chain_top.clone()          # agree on a prefix, then differ
+                y[0, 2] = (y[0, 2] + 1) % 32
+                y[1, 0] = (y[1, 0] + 1) % 32
+                tf_top, _ = teacher_forced_top(d, base, ids[anchors], y)
+                b_top = base.argmax(-1)
+                picked = tf_top if g is None else torch.where(g, tf_top, b_top)
+                self.assertEqual(accepted(chain_top, y, valid), accepted(picked, y, valid))
+                self.assertEqual(accepted(chain_top, y, valid), 2 + 0 + 2)
 
     def test_load_ignores_released_confidence_head(self):
         from safetensors.torch import save_file

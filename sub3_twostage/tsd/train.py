@@ -18,10 +18,13 @@ layer id k (vLLM's convention), so checkpoints load in ``bpd.probe`` and vLLM as
   joint        backbone and Markov head together from random weights
   gate         frozen backbone loaded with --init-from (any DSpark-layout drafter); a fresh Markov
                head trained only on the slots whose backbone top-1 differs from the target argmax,
-               and a gate (linear on the backbone hidden state) trained with BCE to predict those
-               slots. Drafting applies the Markov bias where sigmoid(gate) > tau; validation
-               reports the accepted length for each tau in --gate-taus (0 = always, >1 = never).
-               The gate is saved as ``gate.pt`` next to the drafter.
+               and a gate (linear on the backbone hidden state and the head's rank-r feature of the
+               previous token) trained with BCE on the slots where adding the head changes whether
+               the top-1 is right: label 1 where it turns a wrong top-1 right, 0 where it turns a
+               right one wrong (other slots carry no gate loss). Drafting applies the Markov bias
+               where sigmoid(gate) > tau; validation reports the accepted length for each tau in
+               --gate-taus (0 = always, >1 = never) and with an oracle gate (the head exactly where
+               it turns wrong into right). The gate is saved as ``gate.pt`` next to the drafter.
 
 Loss per slot i (0-based), as in the DSpark paper: 0.1 * CE on the response token
 x_{p+i+1} + 0.9 * TV(target distribution, draft distribution), weighted by exp(-i / gamma).
@@ -93,16 +96,42 @@ SHARED = ("embed_tokens.", "lm_head.")
 
 
 class Gate(torch.nn.Module):
-    """Per-slot logit from the final-norm backbone hidden state [B, N, H] -> [B, N]."""
+    """Per-slot logit [B, N] from the final-norm backbone hidden state [B, N, H] and the Markov
+    head's rank-r feature ``W1[prev]`` of the previous token [B, N, R]."""
 
-    def __init__(self, hidden: int) -> None:
+    def __init__(self, hidden: int, rank: int) -> None:
         super().__init__()
-        self.proj = torch.nn.Linear(hidden, 1)
+        self.proj = torch.nn.Linear(hidden + rank, 1)
         torch.nn.init.zeros_(self.proj.weight)
         torch.nn.init.zeros_(self.proj.bias)
 
-    def forward(self, h: torch.Tensor) -> torch.Tensor:
-        return self.proj(h.float()).squeeze(-1)
+    def forward(self, h: torch.Tensor, feat: torch.Tensor) -> torch.Tensor:
+        return self.proj(torch.cat([h.float(), feat.float()], -1)).float().squeeze(-1)
+
+
+def gate_input(draft: DSparkDraft, prev: torch.Tensor) -> torch.Tensor:
+    """The Markov head's rank-r feature of the previous tokens ``prev`` [B, N], detached."""
+    return draft.markov_head.markov_w1(prev).detach()
+
+
+def gate_targets(base_top, head_top, y, valid):
+    """Slots where adding the Markov head changes whether the top-1 matches ``y`` (``decisive``),
+    and there whether it turns a wrong top-1 right (True) or a right one wrong (False)."""
+    b_ok, h_ok = base_top == y, head_top == y
+    return valid & (b_ok != h_ok), h_ok
+
+
+def accepted(top, y, valid) -> int:
+    """Summed accepted length: leading slots whose top-1 matches ``y``."""
+    return ((top == y) & valid).long().cumprod(1).sum().item()
+
+
+def teacher_forced_top(draft: DSparkDraft, base, anchor_tok, y):
+    """Top-1 of backbone + Markov bias given the correct previous tokens (the anchor token, then
+    ``y``). Inside an accepted prefix greedy drafting feeds the head exactly these tokens, so the
+    accepted length of any per-slot choice between ``base`` and this top-1 is ``accepted`` of it."""
+    prev = torch.cat([anchor_tok[:, None], y[:, :-1]], 1)
+    return (base + draft.markov_head(prev).float()).argmax(-1), prev
 
 
 def load_weights(draft: DSparkDraft, path: str | Path, markov: bool) -> None:
@@ -164,10 +193,10 @@ def block_logits(draft: DSparkDraft, aux, ids, anchors, pos, stage: str):
     return logits, base, h
 
 
-def gate_loss(gate_logit, wrong, valid):
-    """Mean BCE over valid slots; the label is 1 where the backbone top-1 is wrong."""
-    bce = F.binary_cross_entropy_with_logits(gate_logit, wrong.float(), reduction="none")
-    return (bce * valid).sum() / valid.sum().clamp_min(1)
+def gate_loss(gate_logit, label, mask):
+    """Mean BCE over the ``mask`` slots (see ``gate_targets``: label 1 = the head fixes the slot)."""
+    bce = F.binary_cross_entropy_with_logits(gate_logit.float(), label.float(), reduction="none")
+    return (bce * mask).sum() / mask.sum().clamp_min(1)
 
 
 def block_loss(logits, t_logits, y, valid, gamma: float, ce_w: float, tv_w: float):
@@ -190,12 +219,15 @@ def evaluate(draft, target, loader, args, gate=None) -> dict:
     accuracies give the Markov head the correct previous token instead, i.e. its input inside an
     accepted prefix: backbone, backbone + head, wrong -> right (fixed), right -> wrong (broken).
     With a gate: accepted length for each tau in ``args.gate_taus`` (``accept_len`` is the best
-    of them), per-slot statistics at that tau's gate, and per-slot gate accuracy at 0.5."""
+    of them) and with the oracle gate, per-slot statistics at the best tau's gate, the share of
+    slots where the head changes whether the top-1 is right (``decisive``), and the gate's accuracy
+    on those at 0.5. Gated lengths are computed from teacher-forced top-1s (exact, see
+    ``teacher_forced_top``); ``accept_ungated`` drafts greedily and should match tau 0."""
     n = draft.block
     taus = [float(t) for t in args.gate_taus.split(",")] if gate is not None else []
     s = dict(base_ok=torch.zeros(n), final_ok=torch.zeros(n), fixed=torch.zeros(n), broken=torch.zeros(n),
-             changed=torch.zeros(n), gate_ok=torch.zeros(n), gate_on=torch.zeros(n), slots=torch.zeros(n),
-             blocks=0, acc=0.0, acc_tau=torch.zeros(len(taus)), ce=0.0, tv=0.0)
+             changed=torch.zeros(n), gate_ok=torch.zeros(n), gate_on=torch.zeros(n), decisive=torch.zeros(n),
+             slots=torch.zeros(n), blocks=0, acc=0.0, acc_tau=torch.zeros(len(taus)), acc_oracle=0.0, ce=0.0, tv=0.0)
     keep = []     # per batch: (b_top, tf_top_full, y, valid, gate prob) for the per-slot stats at the best tau
     for i, raw in enumerate(loader):
         if args.eval_limit and i >= args.eval_limit:
@@ -217,17 +249,19 @@ def evaluate(draft, target, loader, args, gate=None) -> dict:
             f_top = tf_top = b_top
         else:
             f_top = draft.chain(base, ids[anchors])[0]
-            prev = torch.cat([ids[anchors][:, None], y[:, :-1]], 1)     # the correct previous tokens
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                tf_top = (base + draft.markov_head(prev).float()).argmax(-1)
+                tf_top, prev = teacher_forced_top(draft, base, ids[anchors], y)
         if gate is not None:
-            gp = torch.sigmoid(gate(h))
-            s["gate_ok"] += (((gp > 0.5) == (b_top != y)) & valid).float().sum(0).cpu()
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                gp = torch.sigmoid(gate(h, gate_input(draft, prev))).float()
+            decisive, fixes = gate_targets(b_top, tf_top, y, valid)
+            s["decisive"] += decisive.float().sum(0).cpu()
+            s["gate_ok"] += (((gp > 0.5) == fixes) & decisive).float().sum(0).cpu()
             for j, t in enumerate(taus):
-                g_top = draft.chain(base, ids[anchors], gate=gp > t)[0]
-                s["acc_tau"][j] += ((g_top == y) & valid).long().cumprod(1).sum().item()
+                s["acc_tau"][j] += accepted(torch.where(gp > t, tf_top, b_top), y, valid)
+            s["acc_oracle"] += accepted(torch.where(decisive & fixes, tf_top, b_top), y, valid)
             keep.append((b_top.cpu(), tf_top.cpu(), y.cpu(), valid.cpu(), gp.cpu()))
-        s["acc"] += ((f_top == y) & valid).long().cumprod(1).sum().item()
+        s["acc"] += accepted(f_top, y, valid)
         s["ce"] += ce * b
         s["tv"] += tv * b
         s["blocks"] += b
@@ -244,8 +278,9 @@ def evaluate(draft, target, loader, args, gate=None) -> dict:
             s["gate_on"] += (on & valid).float().sum(0)
             _slot_stats(s, b_top, torch.where(on, tf_top, b_top), y, valid)
         out.update(accept_len=acc_tau[best], accept_ungated=s["acc"] / nb, tau=taus[best],
-                   accept_by_tau=dict(zip(map(str, taus), acc_tau)),
-                   gate_acc=(s["gate_ok"] / ns).tolist(), gate_on=(s["gate_on"] / ns).tolist())
+                   accept_by_tau=dict(zip(map(str, taus), acc_tau)), accept_oracle=s["acc_oracle"] / nb,
+                   gate_acc=(s["gate_ok"] / s["decisive"].clamp_min(1)).tolist(),
+                   decisive=(s["decisive"] / ns).tolist(), gate_on=(s["gate_on"] / ns).tolist())
     return {**out, "base_acc": (s["base_ok"] / ns).tolist(), "final_acc": (s["final_ok"] / ns).tolist(),
             "fixed": (s["fixed"] / ns).tolist(), "broken": (s["broken"] / ns).tolist(),
             "changed": (s["changed"] / ns).tolist()}
@@ -370,7 +405,7 @@ def main() -> None:
     params = set_trainable(draft, args.stage)
     groups = {"bb": [p for n, p in draft.named_parameters() if p.requires_grad and not n.startswith("markov_head.")],
               "mk": [p for n, p in draft.named_parameters() if p.requires_grad and n.startswith("markov_head.")]}
-    gate = Gate(draft.cfg["hidden_size"]).cuda() if args.stage == "gate" else None
+    gate = Gate(draft.cfg["hidden_size"], args.markov_rank).cuda() if args.stage == "gate" else None
     groups["gt"] = list(gate.parameters()) if gate is not None else []
     params = params + groups["gt"]
     draft.train()
@@ -421,7 +456,8 @@ def main() -> None:
         extra = ""
         if gate is not None:
             extra = (f"  accept by tau {' '.join(f'{t}:{v:.3f}' for t, v in m['accept_by_tau'].items())} "
-                     f"(best tau {m['tau']})\n"
+                     f"(best tau {m['tau']}) oracle {m['accept_oracle']:.3f} ungated {m['accept_ungated']:.3f}\n"
+                     f"  decisive  {' '.join(f'{v:.3f}' for v in m['decisive'])}\n"
                      f"  gate_acc  {' '.join(f'{v:.3f}' for v in m['gate_acc'])}\n"
                      f"  gate_on   {' '.join(f'{v:.3f}' for v in m['gate_on'])}\n")
         print(f"val epoch={epoch} step={step} accept_len={m['accept_len']:.3f} ce={m['ce']:.3f} tv={m['tv']:.3f} "
@@ -459,9 +495,12 @@ def main() -> None:
                     loss, ce, tv = block_loss(logits, t_logits, ref, valid, args.gamma, args.ce_weight, args.tv_weight)
                     g_l = 0.0
                 else:
-                    wrong = valid & (base.argmax(-1) != t_logits.argmax(-1))
+                    y, b_top = t_logits.argmax(-1), base.argmax(-1)
+                    wrong = valid & (b_top != y)
                     loss, ce, tv = block_loss(logits, t_logits, ref, wrong, args.gamma, args.ce_weight, args.tv_weight)
-                    g = gate_loss(gate(h.detach()), wrong, valid)
+                    decisive, fixes = gate_targets(b_top, logits.detach().argmax(-1), y, valid)
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        g = gate_loss(gate(h.detach(), gate_input(draft, ids[pos])), fixes, decisive)
                     loss, g_l = loss + args.gate_weight * g, g.item()
                 (loss / args.grad_accum).backward()
                 win.append((loss.item(), ce, tv, g_l))
