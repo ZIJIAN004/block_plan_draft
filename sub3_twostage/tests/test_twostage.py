@@ -9,7 +9,7 @@ import unittest
 import torch
 
 from bpd.probe.dspark import DSparkDraft
-from tsd.train import (Gate, LRControl, accepted, block_logits, block_loss, build, gate_label, gate_loss,
+from tsd.train import (Gate, LRControl, accepted, block_logits, block_loss, build, fix_weights, gate_label, gate_loss,
                        load_weights, pick_anchors, serial_depth, set_trainable, slots, teacher_forced_top)
 
 CFG = dict(block_size=4, mask_token_id=7, target_layer_ids=[1, 2], hidden_size=16, vocab_size=32,
@@ -153,6 +153,34 @@ class TwoStageTest(unittest.TestCase):
         logit2 = logit.clone()
         logit2[0, 5] += 5.0                  # invalid slots carry no loss
         torch.testing.assert_close(l1, gate_loss(logit2, gate_label(base, head, y, valid), valid))
+
+    def test_fix_stage_trains_only_markov_head(self):
+        d = build(CFG)
+        before = snapshot(d)
+        step(d, "fix")
+        after = snapshot(d)
+        self.assertFalse(torch.equal(before["markov_head.markov_w2.weight"], after["markov_head.markov_w2.weight"]))
+        for k in before:
+            if not k.startswith("markov_head."):
+                self.assertTrue(torch.equal(before[k], after[k]), k)
+
+    def test_fix_weights(self):
+        y = torch.tensor([[1, 2, 3, 4, 5, 6]])
+        base = torch.tensor([[1, 0, 3, 0, 0, 0]])
+        ref = torch.tensor([[1, 2, 0, 9, 0, 6]])
+        valid = torch.tensor([[True, True, True, True, True, False]])
+        # both right / fixed / broken / changed but wrong / unchanged wrong / past the end
+        self.assertEqual(fix_weights(base, ref, y, valid, "bbwrong", 0.0).tolist(), [[0, 1, 0, 1, 1, 0]])
+        self.assertEqual(fix_weights(base, ref, y, valid, "c3", 0.0).tolist(), [[0, 0, 0, 1, 1, 0]])
+        torch.testing.assert_close(fix_weights(base, ref, y, valid, "bbwrong", 0.1),
+                                   torch.tensor([[0.1, 1, 0.1, 1, 1, 0]]))
+        # zero-weight slots carry no loss
+        logits, t_logits = torch.randn(1, 6, 32), torch.randn(1, 6, 32)
+        w = fix_weights(base, ref, y, valid, "c3", 0.0)
+        l1 = block_loss(logits, t_logits, y, w, 4.0, 0.1, 0.9)[0]
+        logits2 = logits.clone()
+        logits2[0, :3] += torch.randn(3, 32) * 10
+        torch.testing.assert_close(l1, block_loss(logits2, t_logits, y, w, 4.0, 0.1, 0.9)[0])
 
     def test_serial_depth(self):
         on = torch.tensor([[False] * 4, [True, False, True, False], [True, True, False, True], [True] * 4])
