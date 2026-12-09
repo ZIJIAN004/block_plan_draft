@@ -9,8 +9,8 @@ import unittest
 import torch
 
 from bpd.probe.dspark import DSparkDraft
-from tsd.train import (Gate, LRControl, accepted, block_logits, block_loss, build, gate_input, gate_loss,
-                       gate_targets, load_weights, pick_anchors, set_trainable, slots, teacher_forced_top)
+from tsd.train import (Gate, LRControl, accepted, block_logits, block_loss, build, gate_label, gate_loss,
+                       load_weights, pick_anchors, serial_depth, set_trainable, slots, teacher_forced_top)
 
 CFG = dict(block_size=4, mask_token_id=7, target_layer_ids=[1, 2], hidden_size=16, vocab_size=32,
            intermediate_size=32, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
@@ -122,54 +122,41 @@ class TwoStageTest(unittest.TestCase):
             torch.testing.assert_close(block_logits(d, aux, ids, anchors, pos, "1")[0],
                                        block_logits(d, aux, ids, anchors, pos, "2")[0])
 
-    def test_gate_stage(self):
+    def test_gate_stage_trains_only_the_gate(self):
         d = build(CFG)
-        gate = Gate(16, 8)
+        torch.nn.init.normal_(d.markov_head.markov_w2.weight, std=1.0)
+        gate = Gate(16)
         before, g_before = snapshot(d), {k: v.clone() for k, v in gate.state_dict().items()}
-        params = set_trainable(d, "gate") + list(gate.parameters())
+        self.assertEqual(set_trainable(d, "gate"), [])
+        params = list(gate.parameters())
         aux, ids, mask, anchors, t_logits = batch()
         pos, ref, valid = slots(ids, mask, anchors, 4)
         logits, base, h = block_logits(d, aux, ids, anchors, pos, "gate")
-        self.assertFalse(base.requires_grad or h.requires_grad)
-        feat = gate_input(d, ids[pos])
-        self.assertEqual(tuple(feat.shape), (3, 4, 8))
-        self.assertFalse(feat.requires_grad)
-        y, b_top = t_logits.argmax(-1), base.argmax(-1)
-        wrong = valid & (b_top != y)
-        decisive, fixes = gate_targets(b_top, logits.detach().argmax(-1), y, valid)
-        # a fresh head adds nothing, so no slot is decisive yet and the gate loss is zero
-        self.assertFalse(decisive.any())
-        self.assertEqual(float(gate_loss(gate(h, feat), fixes, decisive)), 0.0)
-        loss = block_loss(logits, t_logits, ref, wrong, 4.0, 0.1, 0.9)[0] + gate_loss(gate(h, feat), fixes, valid)
-        loss.backward()
+        self.assertFalse(logits.requires_grad or base.requires_grad or h.requires_grad)
+        lab = gate_label(base.argmax(-1), logits.argmax(-1), t_logits.argmax(-1), valid)
+        gate_loss(gate(h), lab, valid).backward()
         torch.optim.SGD(params, lr=0.1).step()
         after = snapshot(d)
-        self.assertFalse(torch.equal(before["markov_head.markov_w2.weight"], after["markov_head.markov_w2.weight"]))
         for k in before:
-            if not k.startswith("markov_head."):
-                self.assertTrue(torch.equal(before[k], after[k]), k)
+            self.assertTrue(torch.equal(before[k], after[k]), k)
         self.assertFalse(torch.equal(g_before["proj.bias"], gate.proj.bias))
-        # the head loss ignores slots where the backbone is already right
-        right = valid & ~wrong
-        l1 = block_loss(logits, t_logits, ref, wrong, 4.0, 0.1, 0.9)[0]
-        logits2 = logits.detach().clone()
-        logits2[right] += torch.randn(int(right.sum()), 32) * 10
-        torch.testing.assert_close(l1.detach(), block_loss(logits2, t_logits, ref, wrong, 4.0, 0.1, 0.9)[0])
 
-    def test_gate_targets_fix_vs_break(self):
-        y = torch.tensor([[1, 2, 3, 4, 5]])
-        base = torch.tensor([[1, 0, 3, 0, 0]])
-        head = torch.tensor([[1, 2, 0, 9, 5]])
-        valid = torch.tensor([[True, True, True, True, False]])
-        decisive, fixes = gate_targets(base, head, y, valid)
-        # both right / fixed / broken / both wrong / past the end
-        self.assertEqual(decisive.tolist(), [[False, True, True, False, False]])
-        self.assertEqual(fixes[decisive].tolist(), [True, False])
-        logit = torch.randn(1, 5)
-        l1 = gate_loss(logit, fixes, decisive)
+    def test_gate_label_only_where_the_head_fixes(self):
+        y = torch.tensor([[1, 2, 3, 4, 5, 6]])
+        base = torch.tensor([[1, 0, 3, 0, 0, 0]])
+        head = torch.tensor([[1, 2, 0, 9, 0, 6]])
+        valid = torch.tensor([[True, True, True, True, True, False]])
+        # both right / fixed / broken / changed but wrong / unchanged wrong / past the end
+        self.assertEqual(gate_label(base, head, y, valid).tolist(), [[False, True, False, False, False, False]])
+        logit = torch.randn(1, 6)
+        l1 = gate_loss(logit, gate_label(base, head, y, valid), valid)
         logit2 = logit.clone()
-        logit2[~decisive] += 5.0
-        torch.testing.assert_close(l1, gate_loss(logit2, fixes, decisive))
+        logit2[0, 5] += 5.0                  # invalid slots carry no loss
+        torch.testing.assert_close(l1, gate_loss(logit2, gate_label(base, head, y, valid), valid))
+
+    def test_serial_depth(self):
+        on = torch.tensor([[False] * 4, [True, False, True, False], [True, True, False, True], [True] * 4])
+        self.assertEqual(serial_depth(on), 0 + 1 + 2 + 4)
 
     def test_teacher_forced_accept_matches_greedy_chain(self):
         d = build(CFG)
