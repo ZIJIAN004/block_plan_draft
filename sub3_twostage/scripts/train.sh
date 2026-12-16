@@ -4,6 +4,8 @@
 #   2      Markov head on the frozen stage-1 best
 #   ft     backbone + Markov head, from the stage-2 best, starting at stage 1's final lr (FT_LR overrides)
 #   joint  backbone + Markov head from random weights, for exactly as many updates as 1 + 2 + ft took
+# The fix stage (Markov head only, on the ft best, optionally weighted by a white-box gate via
+# --gate-ckpt) runs from scripts/train_fix.sh.
 #
 #   GPU=1 bash scripts/train.sh                                   # all four
 #   GPU=1 STAGES="2 ft joint" bash scripts/train.sh               # a suffix, in order

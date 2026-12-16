@@ -34,9 +34,16 @@ layer id k (vLLM's convention), so checkpoints load in ``bpd.probe`` and vLLM as
                other valid slot is weighted by --fix-keep-weight (0 = no loss there). Checkpoint
                selection and the lr schedule use the oracle accepted length (backbone + head only at
                the slots where the backbone misses and the head hits), reported as ``accept_oracle``.
+               With --gate-ckpt (a white-box gate, see ``tsd.whitebox``), --fix-select gate /
+               gate_bbwrong weights slots by the gate on the frozen reference head (soft: feasible *
+               sigmoid(logit - --gate-logit-thr); hard: gate on), times a survival weight
+               (--fix-survival); validation then also runs the gated left-to-right walk with the
+               current head and reports ``accept_gated``, used for selection by default
+               (--fix-metric). --w2-reg adds an L2 pull of W2 toward its loaded value.
 
 Loss per slot i (0-based), as in the DSpark paper: 0.1 * CE on the response token
-x_{p+i+1} + 0.9 * TV(target distribution, draft distribution), weighted by exp(-i / gamma).
+x_{p+i+1} + 0.9 * TV(target distribution, draft distribution), weighted by exp(-i / gamma)
+(gamma <= 0: no slot decay).
 Stages 1 and joint start from random weights. Validation reports the mean accepted length of
 greedy drafting (the Markov head conditions on the drafted token) and, per slot, backbone and
 final accuracy against the target argmax with the head given the correct previous token, the
@@ -67,6 +74,7 @@ from torch.utils.data import DataLoader
 
 from bpd.probe.dspark import DSparkDraft
 from bpd.train.dataset import ResponseDataset, collate_single
+from tsd.whitebox import WhiteBoxGate, _alive, compute_mumax, gate_fix_weights, tsg_parallel, tsg_walk, w2_anchor_loss
 
 STAGES = ("1", "2", "ft", "joint", "gate", "fix")
 INIT_MARKOV = {"2": False, "ft": True, "gate": True, "fix": True}   # stages that load --init-from, and whether with its Markov head
@@ -122,16 +130,17 @@ def gate_label(base_top, head_top, y, valid):
     return valid & (base_top != y) & (head_top == y)
 
 
-def fix_weights(base_top, ref_top, y, valid, select: str, keep: float):
+def fix_weights(base_top, ref_top, y, valid, select: str, keep: float, alive=None):
     """Per-slot loss weights for the fix stage: 1 on the selected valid slots (``bbwrong``: backbone
     top-1 misses ``y``; ``c3``: and the reference head top-1 misses it too), ``keep`` on the other
-    valid slots, 0 past the end."""
+    valid slots, 0 past the end; times ``alive`` [B, N] when given."""
     sel = valid & (base_top != y)
     if select == "c3":
         sel = sel & (ref_top != y)
     elif select != "bbwrong":
         raise ValueError(select)
-    return sel.float() + keep * (valid & ~sel).float()
+    w = sel.float() + keep * (valid & ~sel).float()
+    return w if alive is None else w * alive.float()
 
 
 def serial_depth(on) -> int:
@@ -224,19 +233,21 @@ def gate_loss(gate_logit, label, mask):
 
 def block_loss(logits, t_logits, y, valid, gamma: float, ce_w: float, tv_w: float):
     """CE on the reference token ``y`` [B, N] + TV to the target distribution over valid slots,
-    slot-weighted by exp(-i / gamma)."""
+    slot-weighted by exp(-i / gamma) (no decay when gamma <= 0); ``valid`` may be a float weight."""
     tp = t_logits.float().softmax(-1)
     logp = logits.log_softmax(-1)
     ce = -logp.gather(-1, y[..., None])[..., 0]
     tv = 0.5 * (tp - logp.exp()).abs().sum(-1)
-    w = torch.exp(-torch.arange(logits.shape[1], device=logits.device) / gamma) * valid
+    i = torch.arange(logits.shape[1], device=logits.device)
+    decay = torch.exp(-i / gamma) if gamma > 0 else torch.ones(i.shape, device=logits.device)
+    w = decay * valid
     loss = ((ce_w * ce + tv_w * tv) * w).sum() / w.sum().clamp_min(1e-6)
-    nv = valid.sum().clamp_min(1)
+    nv = valid.float().sum().clamp_min(1e-6)
     return loss, ((ce * valid).sum() / nv).item(), ((tv * valid).sum() / nv).item()
 
 
 @torch.no_grad()
-def evaluate(draft, target, loader, args, gate=None) -> dict:
+def evaluate(draft, target, loader, args, gate=None, wb_gate=None) -> dict:
     """Scored against the target argmax on the slots that predict response tokens. The accepted
     length drafts greedily as at inference (the Markov head sees the drafted token). The per-slot
     accuracies give the Markov head the correct previous token instead, i.e. its input inside an
@@ -245,8 +256,11 @@ def evaluate(draft, target, loader, args, gate=None) -> dict:
     accepted length, the share of slots with the Markov bias on and the mean serial depth; per slot,
     the label rate and the gate's recall / precision at 0.5. Gated lengths come from teacher-forced
     top-1s (exact, see ``teacher_forced_top``); ``accept_ungated`` drafts greedily and should match
-    tau 0. ``accept_len`` is the length at tau 0.5."""
+    tau 0. ``accept_len`` is the length at tau 0.5. With ``wb_gate``: ``accept_gated`` drafts left to
+    right with the white-box gate and the bound computed from the current head (see ``tsg_walk``)."""
     n = draft.block
+    curr_mumax = compute_mumax(draft.markov_head) if wb_gate is not None else None
+    wg = dict(acc=0, calls=0, pruned=0, valid=0, flips=0, depth=0, open_dead=0)
     taus = [float(t) for t in args.gate_taus.split(",")] if gate is not None else []
     k = len(taus) + 1                       # the last column is the oracle gate
     s = dict(base_ok=torch.zeros(n), final_ok=torch.zeros(n), fixed=torch.zeros(n), broken=torch.zeros(n),
@@ -287,6 +301,11 @@ def evaluate(draft, target, loader, args, gate=None) -> dict:
                 s["acc_g"][j] += accepted(torch.where(on, tf_top, b_top), y, valid)
                 s["on_g"][j] += on.sum().item()
                 s["depth_g"][j] += serial_depth(on)
+        if wb_gate is not None:
+            r = tsg_walk(wb_gate, draft.markov_head, curr_mumax, base, ids[anchors], valid, y,
+                         eps=args.prune_eps, logit_thr=args.gate_logit_thr, walk_tau=args.walk_tau)
+            for key in wg:
+                wg[key] += r[key]
         s["acc"] += accepted(f_top, y, valid)
         if args.stage != "1":
             s["acc_oracle"] += accepted(torch.where(gate_label(b_top, tf_top, y, valid), tf_top, b_top), y, valid)
@@ -306,6 +325,12 @@ def evaluate(draft, target, loader, args, gate=None) -> dict:
                    on_by_tau=dict(zip(names, on)), depth_by_tau=dict(zip(names, depth)),
                    label=(s["label"] / ns).tolist(), gate_recall=(s["hit"] / s["label"].clamp_min(1)).tolist(),
                    gate_precision=(s["hit"] / s["pred"].clamp_min(1)).tolist())
+    if wb_gate is not None:
+        nv = max(wg["valid"], 1)
+        out.update(accept_gated=wg["acc"] / nb, gate_on=wg["calls"] / nv, pruned_share=wg["pruned"] / nv,
+                   flips_per_block=wg["flips"] / nb, walk_depth=wg["depth"] / nb,
+                   open_dead_share=wg["open_dead"] / max(wg["calls"], 1),
+                   mumax_mean=curr_mumax.float().mean().item(), mumax_max=curr_mumax.float().max().item())
     return {**out, "base_acc": (s["base_ok"] / ns).tolist(), "final_acc": (s["final_ok"] / ns).tolist(),
             "fixed": (s["fixed"] / ns).tolist(), "broken": (s["broken"] / ns).tolist(),
             "changed": (s["changed"] / ns).tolist()}
@@ -359,10 +384,13 @@ def grad_norm(params) -> float:
     return float(torch.stack(gs).norm()) if gs else 0.0
 
 
-def save(draft: DSparkDraft, out: Path, state: dict, gate: Gate | None = None) -> None:
+def save(draft: DSparkDraft, out: Path, state: dict, gate: Gate | None = None,
+         wb_gate: WhiteBoxGate | None = None) -> None:
     draft.save(out)
     if gate is not None:
         torch.save(gate.state_dict(), out / "gate.pt")
+    if wb_gate is not None:
+        torch.save(compute_mumax(draft.markov_head, bf16_round=True).cpu(), out / "mumax.pt")
     torch.save(state, out / "trainer_state.pt")
 
 
@@ -373,7 +401,7 @@ def main() -> None:
     ap.add_argument("--train", type=Path, required=True)
     ap.add_argument("--val", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--init-from", type=Path,
+    ap.add_argument("--init-from", "--init-draft", dest="init_from", type=Path,
                     help="stage 2: a drafter whose backbone is loaded and frozen; ft: stage-2 drafter (all loaded); "
                          "gate: a drafter loaded whole and frozen")
     ap.add_argument("--resume", type=Path, help="a saved checkpoint dir of this run (continues after its epoch)")
@@ -408,16 +436,40 @@ def main() -> None:
                     help="cap on this process's share of GPU memory: past it allocations raise OOM instead of "
                          "spilling into system memory, which the Windows/WSL driver does silently and slowly "
                          "(0 = no cap)")
-    ap.add_argument("--fix-select", choices=("bbwrong", "c3"), default="bbwrong",
+    ap.add_argument("--fix-select", choices=("bbwrong", "c3", "gate", "gate_bbwrong"), default="bbwrong",
                     help="fix stage: slots that carry the loss (see the stage description)")
     ap.add_argument("--fix-keep-weight", type=float, default=0.0,
                     help="fix stage: loss weight of the other valid slots")
+    ap.add_argument("--fix-survival", choices=("auto", "none", "alive", "shat"), default="auto",
+                    help="fix stage: scale slot weights by prefix survival (auto: alive for gate selects, else none)")
+    ap.add_argument("--fix-metric", choices=("auto", "gated", "oracle"), default="auto",
+                    help="fix stage: validation score (auto: gated with --gate-ckpt, else oracle)")
+    ap.add_argument("--gate-ckpt", type=Path, help="white-box gate checkpoint (state, mu, sd, train_prev)")
+    ap.add_argument("--mumax-path", type=Path,
+                    help="per-token max Markov logit of the initial head (default: computed from it)")
+    ap.add_argument("--gate-mode", choices=("soft", "hard"), default="soft",
+                    help="gate selects: sigmoid gate weight (soft) or the 0/1 open decision (hard)")
+    ap.add_argument("--gate-logit-thr", type=float, default=0.0, help="white-box gate: open when logit > thr")
+    ap.add_argument("--prune-eps", type=float, default=0.0, help="white-box gate: margin of the prune bound")
+    ap.add_argument("--walk-tau", type=float, default=0.0,
+                    help="gated drafting: also require running survival > tau (0 = off)")
+    ap.add_argument("--w2-reg", type=float, default=0.0,
+                    help="L2 pull of markov_w2 toward its initial value (0 = off)")
     ap.add_argument("--gate-weight", type=float, default=1.0, help="gate stage: scale of the gate BCE loss")
     ap.add_argument("--gate-taus", default="0,0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8,0.9,2",
                     help="gate stage: thresholds scored at validation (0 = head always on, 2 = never)")
     args = ap.parse_args()
     if (args.stage in INIT_MARKOV) != (args.init_from is not None):
         ap.error("--init-from is required for stages 2, ft, gate and fix and only used there")
+    gate_select = args.fix_select in ("gate", "gate_bbwrong")
+    if args.fix_survival == "auto":
+        args.fix_survival = "alive" if gate_select else "none"
+    if args.fix_metric == "auto":
+        args.fix_metric = "gated" if args.gate_ckpt is not None else "oracle"
+    if args.gate_ckpt is None and (gate_select or args.fix_metric == "gated" or args.fix_survival == "shat"):
+        ap.error("--fix-select gate/gate_bbwrong, --fix-metric gated and --fix-survival shat need --gate-ckpt")
+    if args.w2_reg > 0 and args.stage not in ("fix", "ft"):
+        ap.error("--w2-reg is only used in stages fix and ft (a loaded, trained Markov head)")
 
     from transformers import AutoModelForCausalLM, AutoTokenizer
     random.seed(args.seed)
@@ -433,10 +485,16 @@ def main() -> None:
     if args.init_from:
         load_weights(draft, args.init_from, markov=INIT_MARKOV[args.stage])
     params = set_trainable(draft, args.stage)
-    ref_head = None
-    if args.stage == "fix":                     # the loaded head, frozen, for --fix-select c3
+    ref_head = wb_gate = init_mumax = None
+    if args.stage == "fix" or args.w2_reg > 0:  # the loaded head, frozen: fix-stage selection and --w2-reg
         import copy
         ref_head = copy.deepcopy(draft.markov_head).requires_grad_(False)
+    if args.gate_ckpt is not None:
+        wb_gate = WhiteBoxGate.from_ckpt(args.gate_ckpt, args.block, "cuda")
+        init_mumax = (torch.load(args.mumax_path, map_location="cuda", weights_only=True).float()
+                      if args.mumax_path else compute_mumax(ref_head if ref_head is not None else draft.markov_head))
+        if init_mumax.ndim != 1 or init_mumax.numel() != draft.cfg["vocab_size"]:
+            raise ValueError(f"init_mumax shape {tuple(init_mumax.shape)} != ({draft.cfg['vocab_size']},)")
     groups = {"bb": [p for n, p in draft.named_parameters() if p.requires_grad and not n.startswith("markov_head.")],
               "mk": [p for n, p in draft.named_parameters() if p.requires_grad and n.startswith("markov_head.")]}
     gate = Gate(draft.cfg["hidden_size"]).cuda() if args.stage == "gate" else None
@@ -483,10 +541,14 @@ def main() -> None:
     def validate(epoch: int) -> None:
         nonlocal best, best_step
         draft.eval()
-        m = evaluate(draft, target, val_loader, args, gate)
+        m = evaluate(draft, target, val_loader, args, gate, wb_gate)
         draft.train()
-        score = (-m["gate_bce"] if gate is not None else m["accept_oracle"] if args.stage == "fix"
-                 else m["accept_len"])          # higher is better
+        if gate is not None:                    # higher is better
+            score = -m["gate_bce"]
+        elif args.stage == "fix":
+            score = m["accept_gated"] if args.fix_metric == "gated" else m["accept_oracle"]
+        else:
+            score = m["accept_len"]
         ctl.observe(score)
         m["lr"] = args.lr * ctl.factor(step)
         extra = ""
@@ -499,6 +561,11 @@ def main() -> None:
                      f"  label     {' '.join(f'{v:.3f}' for v in m['label'])}\n"
                      f"  recall    {' '.join(f'{v:.3f}' for v in m['gate_recall'])}\n"
                      f"  precision {' '.join(f'{v:.3f}' for v in m['gate_precision'])}\n")
+        if wb_gate is not None:
+            extra += (f"  gated accept {m['accept_gated']:.3f} on {m['gate_on']:.3f} pruned {m['pruned_share']:.3f} "
+                      f"flips/blk {m['flips_per_block']:.3f} depth {m['walk_depth']:.3f} "
+                      f"open_dead {m['open_dead_share']:.3f} mumax mean {m['mumax_mean']:.3f} "
+                      f"max {m['mumax_max']:.3f}\n")
         print(f"val epoch={epoch} step={step} accept_len={m['accept_len']:.3f} accept_oracle={m['accept_oracle']:.3f} "
               f"ce={m['ce']:.3f} tv={m['tv']:.3f} "
               f"next_lr={m['lr']:.2e} decays={ctl.decays} stop={ctl.stop}\n{extra}"
@@ -512,12 +579,13 @@ def main() -> None:
         if score > best:
             best, best_step = score, step
             save(draft, args.out / "best", dict(epoch=epoch, step=step, best=best, tau=m.get("tau"),
-                                                args=vars(args)), gate)
+                                                args=vars(args)), gate, wb_gate)
 
     def finished() -> bool:
         return step >= args.max_steps if args.max_steps else ctl.stop
 
     t0, win, last_val = time.time(), [], -1
+    w2_win, slot_w, slot_n = [], 0.0, 0.0       # --w2-reg loss and fix-stage mean slot weight per log window
     lab_n, val_n = torch.zeros(args.block, device="cuda"), torch.zeros(args.block, device="cuda")   # gate stage: label rate per slot
     for epoch in range(start_epoch, 10**9 if args.max_steps else args.max_epochs):
         if finished():
@@ -534,11 +602,31 @@ def main() -> None:
                         t_logits = draft.lm_head(last[pos])
                 if gate is None:
                     w = valid
-                    if ref_head is not None:
+                    if args.stage == "fix":
                         with torch.no_grad():
                             y_t = t_logits.argmax(-1)
-                            ref_top = (base + ref_head(ids[pos]).float()).argmax(-1)
-                            w = fix_weights(base.argmax(-1), ref_top, y_t, valid, args.fix_select, args.fix_keep_weight)
+                            if args.fix_select in ("gate", "gate_bbwrong"):
+                                prev_ref = torch.cat([ids[anchors][:, None], y_t[:, :-1]], 1)
+                                w = gate_fix_weights(wb_gate, ref_head, init_mumax, base, prev_ref, y_t, valid,
+                                                     select=args.fix_select, gate_mode=args.gate_mode,
+                                                     survival_mode=args.fix_survival, keep=args.fix_keep_weight,
+                                                     eps=args.prune_eps, logit_thr=args.gate_logit_thr)
+                            else:
+                                ref_top = (base + ref_head(ids[pos]).float()).argmax(-1)
+                                alive = None
+                                if args.fix_survival != "none":
+                                    prev_ref = torch.cat([ids[anchors][:, None], y_t[:, :-1]], 1)
+                                    if wb_gate is not None:
+                                        p = tsg_parallel(wb_gate, ref_head, init_mumax, base, prev_ref, valid, y=y_t,
+                                                         eps=args.prune_eps, logit_thr=args.gate_logit_thr)
+                                        alive = p["shat"] if args.fix_survival == "shat" else p["alive"]
+                                    else:
+                                        tf = (base + ref_head(prev_ref).float()).argmax(-1)
+                                        alive = _alive(tf, y_t, valid)[0]
+                                w = fix_weights(base.argmax(-1), ref_top, y_t, valid, args.fix_select,
+                                                args.fix_keep_weight, alive)
+                        slot_w += w.float().sum().item()
+                        slot_n += valid.float().sum().item()
                     loss, ce, tv = block_loss(logits, t_logits, ref, w, args.gamma, args.ce_weight, args.tv_weight)
                     g_l = 0.0
                 else:
@@ -554,6 +642,10 @@ def main() -> None:
                 win.append((loss.item(), ce, tv, g_l))
             if (i + 1) % args.grad_accum and i + 1 != len(loader):
                 continue
+            if args.w2_reg > 0:
+                reg = args.w2_reg * w2_anchor_loss(draft.markov_head.markov_w2.weight, ref_head.markov_w2.weight)
+                reg.backward()
+                w2_win.append(reg.item())
             g_bb, g_mk, g_gt = grad_norm(groups["bb"]), grad_norm(groups["mk"]), grad_norm(groups["gt"])
             gnorm = torch.nn.utils.clip_grad_norm_(params, args.grad_clip).item()
             set_lr()
@@ -563,17 +655,20 @@ def main() -> None:
             step += 1
             if step % args.log_every == 0 and win:
                 l, c, t, gl = (sum(x) / len(win) for x in zip(*win))
+                w2l = sum(w2_win) / len(w2_win) if w2_win else 0.0
+                sw = slot_w / max(slot_n, 1.0)
                 print(f"epoch={epoch} step={step} loss={l:.4f} ce={c:.3f} tv={t:.3f} gate_bce={gl:.4f} "
+                      f"w2_loss={w2l:.4g} slot_weight={sw:.3f} "
                       f"gnorm={gnorm:.3f} (bb {g_bb:.3f} mk {g_mk:.4f} gt {g_gt:.4f}) lr={lr:.2e} "
                       f"{time.time() - t0:.0f}s mem={torch.cuda.max_memory_allocated() / 2**30:.1f}GB", flush=True)
                 log.write(json.dumps({"type": "train", "epoch": epoch, "step": step, "loss": l, "ce": c, "tv": t,
-                                      "gate_bce": gl, "gnorm": gnorm, "gnorm_bb": g_bb, "gnorm_mk": g_mk,
+                                      "gate_bce": gl, "w2_loss": w2l, "slot_weight": sw, "gnorm": gnorm, "gnorm_bb": g_bb, "gnorm_mk": g_mk,
                                       "gnorm_gt": g_gt, "lr": lr, "sec": time.time() - t0,
                                       "mem_gb": torch.cuda.max_memory_allocated() / 2**30,
                                       **({"label": (lab_n / val_n.clamp_min(1)).tolist()} if gate is not None else {})})
                           + "\n")
                 log.flush()
-                win = []
+                win, w2_win, slot_w, slot_n = [], [], 0.0, 0.0
                 lab_n, val_n = torch.zeros_like(lab_n), torch.zeros_like(val_n)
             if step % args.eval_every == 0:
                 validate(epoch)
@@ -586,7 +681,7 @@ def main() -> None:
         save(draft, args.out / "last", dict(optimizer=opt.state_dict(), lr_control=ctl.state_dict(),
                                             loader_rng=gen.get_state(), anchor_rng=anchor_rng.get_state(),
                                             epoch=epoch, step=step, best=best, best_step=best_step,
-                                            args=vars(args)), gate)
+                                            args=vars(args)), gate, wb_gate)
     (args.out / "done.json").write_text(json.dumps(dict(steps=step, best=best, best_step=best_step,
                                                         decays=ctl.decays, stopped=ctl.stop,
                                                         final_lr=args.lr * ctl.scale)) + "\n")
