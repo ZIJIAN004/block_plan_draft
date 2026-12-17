@@ -1,3 +1,0 @@
-# data preparation
-huggingface_hub
-pyarrow

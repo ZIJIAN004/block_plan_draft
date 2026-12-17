@@ -1,6 +1,6 @@
 """CPU tests on a tiny drafter (no model weights needed).
 
-    PYTHONPATH=.:../sub1_specdec python -m unittest tests.test_twostage
+    PYTHONPATH=. python -m unittest tests.test_twostage
 """
 
 import tempfile
@@ -8,7 +8,7 @@ import unittest
 
 import torch
 
-from bpd.probe.dspark import DSparkDraft
+from tsd.dspark import DSparkDraft
 from tsd.train import (Gate, LRControl, accepted, block_logits, block_loss, build, fix_weights, gate_label, gate_loss,
                        load_weights, pick_anchors, serial_depth, set_trainable, slots, teacher_forced_top)
 from tsd.whitebox import (NEW_FEATS, MicroGate, WhiteBoxGate, base_stats, compute_mumax, feasible, gate_fix_weights,

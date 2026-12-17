@@ -18,7 +18,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from ..train.model import DraftConfig, DraftDecoderLayer, RMSNorm, RotaryEmbedding
+from .model import DraftConfig, DraftDecoderLayer, RMSNorm, RotaryEmbedding
 
 
 def block_mask(anchors: torch.Tensor, n_ctx: int, n: int) -> torch.Tensor:

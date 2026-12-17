@@ -13,15 +13,15 @@
 # Outputs: $RUNS/stagefix_<select>_keep<w>/. Extra train arguments: EXTRA="--eval-limit 500".
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source ../sub1_specdec/scripts/wsl_keepalive.sh
+source scripts/wsl_keepalive.sh
 start_wsl_keepalive "$$" < /dev/null || true
 
 PY_BIN="${PY:-/home/mr_jiang/miniforge3/envs/speed_up/bin/python}"
 TARGET="${TARGET:-/home/mr_jiang/models/Qwen3-4B}"
-DATA="${DATA:-../sub1_specdec/data/mathcode/responses}"
+DATA="${DATA:-../data/mathcode/responses}"
 RUNS="${RUNS:?set RUNS to a run dir that has stage1/ and stageft/}"
 export CUDA_VISIBLE_DEVICES="${GPU:?set GPU=0 or GPU=1}"
-export PYTHONPATH="$PWD:$PWD/../sub1_specdec${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 gate=()
 [ -n "${GATE_CKPT:-}" ] && gate+=(--gate-ckpt "$GATE_CKPT")

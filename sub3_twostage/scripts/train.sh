@@ -17,15 +17,15 @@
 # SWAN_PY (an env that has swanlab; the training env does not need it); SWAN_MODE=offline to keep it local.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-source ../sub1_specdec/scripts/wsl_keepalive.sh
+source scripts/wsl_keepalive.sh
 start_wsl_keepalive "$$" < /dev/null || true        # one keep-alive for the whole chain
 
 PY_BIN="${PY:-/home/mr_jiang/miniforge3/envs/speed_up/bin/python}"
 TARGET="${TARGET:-/home/mr_jiang/models/Qwen3-4B}"
-DATA="${DATA:-../sub1_specdec/data/responses}"
+DATA="${DATA:-../data/mathcode/responses}"
 RUNS="${RUNS:-runs}"
 export CUDA_VISIBLE_DEVICES="${GPU:?set GPU=0 or GPU=1}"
-export PYTHONPATH="$PWD:$PWD/../sub1_specdec${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 done_field() {   # done_field <stage> <key>: a field of a finished stage's done.json
     "$PY_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$RUNS/stage$1/done.json" "$2"

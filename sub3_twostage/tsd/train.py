@@ -7,10 +7,10 @@
     python -m tsd.train --stage gate  --out runs/gate   --init-from runs/stageft/best ...
     python -m tsd.train --stage fix   --out runs/fix    --init-from runs/stageft/best --fix-select bbwrong ...
 
-Model: ``bpd.probe.dspark.DSparkDraft`` (block of N query slots after the anchor, context
+Model: ``tsd.dspark.DSparkDraft`` (block of N query slots after the anchor, context
 strictly before the anchor, vanilla Markov head ``W2 @ W1[prev]``), embeddings and lm_head
 shared with the frozen target. Target features are HF ``hidden_states[k + 1]`` for each target
-layer id k (vLLM's convention), so checkpoints load in ``bpd.probe`` and vLLM as they are.
+layer id k (vLLM's convention), so checkpoints load in vLLM directly.
 
   stage 1      backbone only; the loss is on the backbone logits
   stage 2      Markov head only, on a frozen backbone loaded with --init-from; the loss is on
@@ -72,8 +72,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from bpd.probe.dspark import DSparkDraft
-from bpd.train.dataset import ResponseDataset, collate_single
+from .dspark import DSparkDraft
+from .dataset import ResponseDataset, collate_single
 from tsd.whitebox import WhiteBoxGate, _alive, compute_mumax, gate_fix_weights, tsg_parallel, tsg_walk, w2_anchor_loss
 
 STAGES = ("1", "2", "ft", "joint", "gate", "fix")
