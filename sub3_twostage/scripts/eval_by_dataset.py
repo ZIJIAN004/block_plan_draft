@@ -36,6 +36,7 @@ def parse_args():
     p.add_argument("--out", required=True)
     p.add_argument("--block-size", type=int, default=7)
     p.add_argument("--max-seq-len", type=int, default=6144)
+    p.add_argument("--markov-rank", type=int, default=256, help="Markov head hidden width r; must match the draft checkpoint")
     p.add_argument("--limit", type=int, default=None)
     return p.parse_args()
 
@@ -72,7 +73,7 @@ def main():
     target.requires_grad_(False)
 
     draft = (
-        build(draft_config(target.config, N, 5, 256, [1, 9, 17, 25, 33]), target)
+        build(draft_config(target.config, N, 5, args.markov_rank, [1, 9, 17, 25, 33]), target)
         .cuda()
         .eval()
     )
