@@ -7,29 +7,29 @@ import unittest
 
 import torch
 
-from tsd.heads import HEADS, SeqHead, unit_rms
+from tsd.heads import HEADS, W1_STD, SeqHead, unit_rms
 
 B, N, H, V, R = 5, 4, 16, 32, 8
 
 
-def make(kind, trained=True):
-    """A head with random W1 and W2; ``trained``: the added branch has left its zero start."""
+def make(kind):
     torch.manual_seed(0)
     head = SeqHead(V, H, R, kind)
     torch.nn.init.normal_(head.markov.markov_w2.weight, std=1.0)
     torch.nn.init.normal_(head.markov.markov_w1.weight, std=1.0)
-    if trained and kind != "vanilla":
-        torch.nn.init.normal_(head.up.weight, std=1.0)
     return head, torch.randn(B, N, V), torch.randn(B, N, H), torch.randint(0, V, (B, N))
 
 
 class HeadsTest(unittest.TestCase):
-    def test_starts_as_the_markov_head_and_learns(self):
+    def test_starts_as_noop_and_learns(self):
         for kind in HEADS:
-            head, base, h, prev = make(kind, trained=False)
-            self.assertTrue(torch.equal(head(prev, h), head.markov(prev)), kind)
+            head = SeqHead(V, H, R, kind)
+            _, _, h, prev = make(kind)
+            out = head(prev, h)
+            self.assertEqual(out.shape, (B, N, V))
+            self.assertEqual(out.abs().max().item(), 0.0)
             opt = torch.optim.SGD(head.parameters(), lr=0.5)
-            for _ in range(2):                  # U moves first, then everything behind it
+            for _ in range(2):                  # W2 moves first, then everything behind it
                 opt.zero_grad()
                 torch.nn.functional.cross_entropy(head(prev, h).reshape(-1, V), prev.roll(1, 1).reshape(-1)).backward()
                 opt.step()
@@ -37,16 +37,14 @@ class HeadsTest(unittest.TestCase):
                 self.assertGreater(p.grad.abs().sum().item(), 0.0, f"{kind} {name}")
 
     def test_inputs_are_balanced_at_the_start(self):
-        """Real widths, W1 as small as at its own initialisation: token and hidden state weigh the same."""
+        """At the real widths the previous token and the hidden state weigh the same."""
         torch.manual_seed(0)
-        prev, h = torch.randint(0, 500, (400,)), torch.randn(400, 2560) * 7
+        prev, h = torch.randint(0, 500, (400,)), unit_rms(torch.randn(400, 2560) * 7)
         for kind in ("ctx", "rnn"):
             head = SeqHead(500, 2560, 64, kind)
-            torch.nn.init.normal_(head.markov.markov_w1.weight, std=0.02)
-            head.set_token_scale(prev)
-            e, w = head.markov.markov_w1(prev) * head.token_scale, head.mix.weight
-            token, hidden = (e @ w[:, :64].T).std().item(), (unit_rms(h) @ w[:, 64:64 + 2560].T).std().item()
-            self.assertAlmostEqual(token / hidden, 1.0, delta=0.15, msg=kind)
+            e, w = head.markov.markov_w1(prev) / W1_STD, head.proj.weight
+            token, hidden = (e, h @ w.T) if kind == "ctx" else (e @ w[:, 64:128].T, h @ w[:, 128:].T)
+            self.assertAlmostEqual((token.std() / hidden.std()).item(), 1.0, delta=0.15, msg=kind)
 
     def test_chain_matches_teacher_forcing_on_its_own_tokens(self):
         for kind in HEADS:

@@ -1,14 +1,12 @@
-"""Add inputs to a trained Markov head and train several such heads at once (see ``tsd.heads``).
+"""Stage 2 for several sequential heads at once, to screen head designs (see ``tsd.heads``).
 
-    python -m tsd.train_heads --target ... --train ... --val ... --init-from runs/X/stage2/best \
+    python -m tsd.train_heads --target ... --train ... --val ... --init-from runs/X/stage1/best \
         --out runs/X/heads --markov-rank 64
 
-``--init-from`` is a stage-2 checkpoint: its backbone is frozen, and every head starts as its Markov
-head, so all heads score the same at step 0 (validated and logged). ``vanilla`` only trains that head
-further and is the control for the extra updates. The target and the backbone run once per response;
-each head then takes its own loss, optimizer, learning-rate schedule and early stop. W1 and W2 are
-already trained and use --head-lr, the new layers --lr. Loss, data and anchors are those of
-``tsd.train --stage 2``. Each ``<out>/<head>/best.pt`` holds that head's best weights;
+The target and the stage-1 backbone are frozen and run once per response; each head then takes its
+own loss, optimizer, learning-rate schedule and early stop. Loss, data order, anchors and defaults
+are those of ``tsd.train --stage 2``, so ``vanilla`` repeats that run and serves as the control.
+Every head starts from the same W1. Each ``<out>/<head>/best.pt`` holds that head's best weights;
 ``<out>/last.pt`` holds everything needed for --resume and is written after every epoch.
 """
 
@@ -39,17 +37,14 @@ class Run:
         self.head = SeqHead(draft.cfg["vocab_size"], draft.cfg["hidden_size"], args.markov_rank, name).cuda()
         self.head.markov.load_state_dict(draft.markov_head.state_dict())
         self.params = list(self.head.parameters())
-        groups = [dict(params=list(self.head.markov.parameters()), base_lr=args.head_lr)]
-        if self.head.new_params():
-            groups.append(dict(params=self.head.new_params(), base_lr=args.lr))
-        self.opt = torch.optim.AdamW(groups, lr=args.lr, weight_decay=args.weight_decay, fused=True)
+        self.opt = torch.optim.AdamW(self.params, lr=args.lr, weight_decay=args.weight_decay, fused=True)
         self.ctl = LRControl(args.warmup_steps, args.patience, args.min_delta, args.lr_decay, args.max_decays)
         self.best, self.best_step, self.steps, self.win = -math.inf, 0, 0, []
 
     def update(self, step: int) -> float:
         gnorm = torch.nn.utils.clip_grad_norm_(self.params, self.args.grad_clip).item()
         for g in self.opt.param_groups:
-            g["lr"] = g["base_lr"] * self.ctl.factor(step)
+            g["lr"] = self.args.lr * self.ctl.factor(step)
         self.opt.step()
         self.opt.zero_grad(set_to_none=True)
         self.steps = step + 1
@@ -111,7 +106,7 @@ def main() -> None:
     ap.add_argument("--target", required=True)
     ap.add_argument("--train", type=Path, required=True)
     ap.add_argument("--val", type=Path, required=True)
-    ap.add_argument("--init-from", type=Path, required=True, help="stage-2 checkpoint (backbone and Markov head)")
+    ap.add_argument("--init-from", type=Path, required=True, help="stage-1 checkpoint (backbone)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--resume", type=Path, help="a last.pt of this run")
     ap.add_argument("--heads", default=",".join(HEADS))
@@ -123,8 +118,7 @@ def main() -> None:
     ap.add_argument("--max-anchors", type=int, default=64)
     ap.add_argument("--max-epochs", type=int, default=20)
     ap.add_argument("--max-steps", type=int, default=0, help="stop after this many updates (0 = early stop only)")
-    ap.add_argument("--lr", type=float, default=3e-4, help="rate of the new layers")
-    ap.add_argument("--head-lr", type=float, default=3.75e-5, help="rate of W1 and W2 (default: where stage 2 ended)")
+    ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--weight-decay", type=float, default=0.01)
     ap.add_argument("--warmup-steps", type=int, default=75)
     ap.add_argument("--patience", type=int, default=2)
@@ -152,16 +146,12 @@ def main() -> None:
     target.requires_grad_(False)
     layer_ids = [int(x) for x in args.target_layers.split(",")]
     draft = build(draft_config(target.config, args.block, args.layers, args.markov_rank, layer_ids), target).cuda()
-    load_weights(draft, args.init_from, markov=True)
+    load_weights(draft, args.init_from, markov=False)
     draft.requires_grad_(False)
     runs = [Run(name, draft, args) for name in names]
 
     train_set = ResponseDataset(args.train, tok, max_seq_len=args.max_seq_len)
     val_set = ResponseDataset(args.val, tok, max_seq_len=args.max_seq_len)
-    seen = [train_set[i] for i in range(min(256, len(train_set)))]
-    seen = torch.cat([x["input_ids"].flatten()[x["loss_mask"].flatten()] for x in seen]).cuda()
-    for r in runs:
-        r.head.set_token_scale(seen)
     gen = torch.Generator().manual_seed(args.seed)
     anchor_rng = torch.Generator().manual_seed(args.seed + 1)
     loader = DataLoader(train_set, batch_size=1, shuffle=True, collate_fn=collate_single, generator=gen, num_workers=2)
@@ -191,7 +181,7 @@ def main() -> None:
             r = next(r for r in live if r.name == name)
             r.ctl.observe(m["accept_len"])
             print(f"val {name} epoch={epoch} step={step} accept_len={m['accept_len']:.3f} "
-                  f"accept_oracle={m['accept_oracle']:.3f} lr_factor={r.ctl.factor(step):.3g} "
+                  f"accept_oracle={m['accept_oracle']:.3f} next_lr={args.lr * r.ctl.factor(step):.2e} "
                   f"decays={r.ctl.decays} stop={r.ctl.stop} "
                   f"final_acc {' '.join(f'{v:.3f}' for v in m['final_acc'])}", flush=True)
             log.write(json.dumps({"type": "val", "head": name, "epoch": epoch, "step": step, **m}) + "\n")
@@ -206,8 +196,6 @@ def main() -> None:
         return all(r.ctl.stop for r in runs) or (args.max_steps > 0 and step >= args.max_steps)
 
     t0, last_val = time.time(), step
-    if not args.resume:
-        validate(0)                             # the starting point: the same score for every head
     for epoch in range(start_epoch, args.max_epochs):
         if finished():
             break
@@ -237,7 +225,7 @@ def main() -> None:
                     l, c, t = (sum(x) / len(r.win) for x in zip(*r.win))
                     r.win = []
                     rec = dict(type="train", head=r.name, epoch=epoch, step=step, loss=l, ce=c, tv=t,
-                               gnorm=gnorm[r.name], lr=r.opt.param_groups[-1]["lr"], sec=time.time() - t0,
+                               gnorm=gnorm[r.name], lr=r.opt.param_groups[0]["lr"], sec=time.time() - t0,
                                mem_gb=torch.cuda.max_memory_allocated() / 2**30)
                     log.write(json.dumps(rec) + "\n")
                     print(f"{r.name:8s} epoch={epoch} step={step} loss={l:.4f} ce={c:.3f} tv={t:.3f} "
