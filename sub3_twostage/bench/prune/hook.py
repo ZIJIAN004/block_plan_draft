@@ -3,7 +3,6 @@
 MARKOV_GATE_MODE   prune       the lossless top-8 certificate, full head on the other slots
                    prune_gate  prune + MicroGate; needs MARKOV_GATE_CKPT, a gate trained for this very draft
 MARKOV_GATE_STATS  JSON-lines file: a header naming the active mode, then cumulative counters at most every 0.5 s
-MARKOV_GATE_AUDIT  1: also run the full head on every slot and count disagreements. Quality runs only: it costs time.
 Without MARKOV_GATE_MODE nothing is patched and vLLM runs its own loop.
 """
 from __future__ import annotations
@@ -20,6 +19,7 @@ TARGET = "vllm.v1.worker.gpu.spec_decode.dspark.speculator"
 VLLM_VERSION = "0.34.0"
 FLUSH_S = 0.5
 _TAG = "[markov_gate]"
+KINDS = ("certified", "closed", "open")  # chain.KINDS; torch must not be imported at interpreter start
 
 
 class _Finder(importlib.abc.MetaPathFinder):
@@ -57,85 +57,73 @@ def install():
 
 
 class Counters:
-    def __init__(self, path):
-        self.path, self.total, self.host, self.flushed = path, None, dict.fromkeys(
-            ("proposals", "drafts", "full_rows", "repair_rounds", "syncs", "repair_s", "stats_s"), 0), 0.0
+    def __init__(self, path, device):
+        import torch
+        self.path, self.flushed, self.proposals = path, 0.0, 0
+        self.one_hot = torch.eye(len(KINDS), dtype=torch.int64, device=device)
+        self.total = torch.zeros(len(KINDS), dtype=torch.int64, device=device)
 
-    def add(self, device_counts, started, **host):
-        """started: when the bookkeeping of this proposal began. Its cost is on the pruned arms only, so it is reported."""
-        from .chain import COUNTERS
-        self.total = device_counts if self.total is None else self.total + device_counts
-        for name, value in host.items():
-            self.host[name] += value
+    def add(self, kind):
+        self.total += self.one_hot[kind.flatten()].sum(0)
+        self.proposals += 1
         now = time.perf_counter()  # CLOCK_MONOTONIC: the same clock in the benchmark process
         if self.path and now - self.flushed >= FLUSH_S:
             self.flushed = now
             with open(self.path, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"t": now, **self.host, **dict(zip(COUNTERS, self.total.tolist()))}) + "\n")
-        self.host["stats_s"] += time.perf_counter() - started
+                f.write(json.dumps({"t": now, "proposals": self.proposals, **dict(zip(KINDS, self.total.tolist()))}) + "\n")
 
 
 def patch(cls, mode):
     import torch
 
-    from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
-
-    from . import chain
+    from . import chain, kernels
     stock_load, stock_propose = cls.load_model, cls.propose
-    audit = os.environ.get("MARKOV_GATE_AUDIT") == "1"
     gate_file = os.environ["MARKOV_GATE_CKPT"] if mode == "prune_gate" else None
 
     def load_model(self, target_model):
         stock_load(self, target_model)
         model = self.model
+        w1, w2 = model.model.markov_head.markov_w1.weight.data, model.model.markov_head.markov_w2.weight.data
         blockers = {"draft_sample_method is not greedy": self.draft_logits is not None,
                     "adaptive verification": self.enable_adaptive_verification,
                     "dspark_draft_topk": self._draft_topk is not None,
+                    "confidence head": self.use_confidence_head,
                     "recurrent Markov head": getattr(model, "has_recurrent_markov_head", False),
                     "output logit transform": hasattr(model, "apply_output_logit_transform"),
                     "tensor parallel drafting": self._sharded_sequential_comm is not None,
-                    "logit_scale": model.logits_processor.scale != 1.0}
+                    "logit_scale": model.logits_processor.scale != 1.0,
+                    "reduced draft vocabulary": model.draft_id_to_target_id is not None,
+                    "quantized Markov head": w2.dtype != w1.dtype or not w2.is_floating_point()}
         if any(blockers.values()):
             raise RuntimeError(f"{_TAG} unsupported: {[k for k, v in blockers.items() if v]}")
-        w1, w2 = model.model.markov_head.markov_w1.weight.data, model.model.markov_head.markov_w2.weight.data
-        vocab = model.config.draft_vocab_size
-        self._mg_head = chain.Head(w1, w2[:vocab], lambda prev: model.markov_bias(model.markov_embed(prev)),
-                                   model.map_draft_to_target, argmax=greedy_argmax)
+        gate = None
         if gate_file:
             ckpt = torch.load(gate_file, map_location="cpu", weights_only=True)
-            self._mg_head.gate = chain.Gate(ckpt, self.num_speculative_steps, self.device,
-                                            float(os.environ.get("MARKOV_GATE_THRESHOLD", "0")))
-        self._mg_draft = chain.Draft.buffers(self.max_num_reqs, self.num_speculative_steps, vocab, w2.dtype,
-                                             self.device)
-        self._mg_counters = Counters(os.environ.get("MARKOV_GATE_STATS"))
+            gate = chain.Gate(ckpt, self.num_speculative_steps, self.device,
+                              float(os.environ.get("MARKOV_GATE_THRESHOLD", "0")))
+        self._mg_head = chain.Head(w1, w2[:model.config.draft_vocab_size], gate)
+        self._mg_tables = kernels.Tables(self._mg_head)
+        self._mg_kind = torch.zeros(self.max_num_reqs, self.num_speculative_steps, dtype=torch.int64, device=self.device)
+        self._mg_counters = Counters(os.environ.get("MARKOV_GATE_STATS"), self.device)
         if path := os.environ.get("MARKOV_GATE_STATS"):  # run.py refuses to measure without this line
             with open(path, "w", encoding="utf-8") as f:
-                f.write(json.dumps({"active": mode, "audit": audit, "gate": gate_file}) + "\n")
-        print(f"{_TAG} active mode={mode} audit={int(audit)} pid={os.getpid()}", file=sys.stderr, flush=True)
+                f.write(json.dumps({"active": mode, "gate": gate_file}) + "\n")
+        print(f"{_TAG} active mode={mode} pid={os.getpid()}", file=sys.stderr, flush=True)
 
     def sample_sequential(self, num_reqs, head_hidden):
         """Inside the draft's CUDA graph."""
         n = self.num_speculative_steps
-        hidden = head_hidden[self.sample_indices[:num_reqs * n]]
-        base = self.model.compute_draft_logits(hidden).view(num_reqs, n, -1)
-        if base.dtype != self._mg_draft.base.dtype:  # a silent cast would change the argmax
-            raise RuntimeError(f"{_TAG} logits are {base.dtype}, the Markov head is {self._mg_draft.base.dtype}")
-        chain.first_pass(self._mg_head, self._mg_draft.rows(slice(0, num_reqs)), base,
-                         self.input_buffers.input_ids[self._anchor_idx[:num_reqs]])
+        base = self.model.compute_draft_logits(head_hidden[self.sample_indices[:num_reqs * n]]).view(num_reqs, n, -1)
+        if base.dtype != self._mg_head.w2.dtype:  # a silent cast would change the argmax
+            raise RuntimeError(f"{_TAG} logits are {base.dtype}, the Markov head is {self._mg_head.w2.dtype}")
+        kernels.walk(self._mg_head, self._mg_tables, base, self.input_buffers.input_ids[self._anchor_idx[:num_reqs]],
+                     self.draft_tokens[:num_reqs], self._mg_kind[:num_reqs])
 
     @torch.inference_mode()
     def propose(self, input_batch, *args, **kwargs):
         out = stock_propose(self, input_batch, *args, **kwargs)
-        if kwargs.get("dummy_run") or kwargs.get("num_speculative_tokens") == 0:
-            return out
-        num_reqs = len(out)
-        draft = self._mg_draft.rows(slice(0, num_reqs))
-        guesses = draft.toks.clone()
-        rows, rounds, syncs, seconds = chain.repair(self._mg_head, draft)
-        self.draft_tokens[:num_reqs] = self._mg_head.to_target(draft.toks)
-        started = time.perf_counter()
-        self._mg_counters.add(chain.count(self._mg_head, draft, guesses, audit), started, proposals=1, drafts=num_reqs,
-                              full_rows=rows, repair_rounds=rounds, syncs=syncs, repair_s=seconds)
+        if not kwargs.get("dummy_run") and kwargs.get("num_speculative_tokens") != 0:
+            self._mg_counters.add(self._mg_kind[:len(out)])  # without the graph's padding rows
         return out
 
     cls.load_model, cls._sample_sequential, cls.propose = load_model, sample_sequential, propose

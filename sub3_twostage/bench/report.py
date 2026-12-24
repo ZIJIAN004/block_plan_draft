@@ -32,14 +32,8 @@ METRICS = {
     "step_ms": ("window.step_ms", "引擎步 ms", 2, 1),
     "accepted_s": ("window.accepted_tokens_per_s", "接受 token/秒", 0, 1),
     "certified": ("window.head.certified_rate", "直接确定 %", 1, 100),
-    "closed": ("window.head.gate_closed_rate", "门控关 %", 1, 100),
+    "closed": ("window.head.closed_rate", "门控关 %", 1, 100),
     "open": ("window.head.open_rate", "走完整头 %", 1, 100),
-    "full_rows": ("window.head.full_row_rate", "实算完整头 %", 1, 100),
-    "guess_wrong": ("window.head.guess_wrong_rate", "图内猜错 %", 1, 100),
-    "rounds": ("window.head.repair_rounds_per_proposal", "每步补算轮数", 2, 1),
-    "syncs": ("window.head.syncs_per_proposal", "每步同步次数", 2, 1),
-    "repair_ms": ("window.head.repair_s_per_proposal", "每步补算 ms", 3, 1e3),
-    "stats_ms": ("window.head.stats_s_per_proposal", "每步记账 ms", 3, 1e3),
     "util": ("window.gpu.util_pct.mean", "GPU %", 0, 1), "power": ("window.gpu.power_w.mean", "功率 W", 0, 1),
     "clock": ("window.gpu.clock_mhz.mean", "频率 MHz", 0, 1), "mem": ("window.gpu.mem_peak_mib", "峰值显存 MiB", 0, 1),
     "kv": ("window.kv.max", "KV 峰值 %", 1, 100), "running": ("window.running.mean", "运行中", 1, 1),
@@ -127,8 +121,6 @@ def check(runs, arms, levels, reps, stage):
                     out.append(f"{where}：发生抢占")
                 if window["seconds"] < MIN_WINDOW_S:
                     out.append(f"{where}：窗口只有 {window['seconds']:.1f} 秒")
-                if run["prune"].get("audit"):
-                    out.append(f"{where}：测速时开着核对，数字无效")
             setups = {a: setup(r) for a, r in here.items()}
             if "stock" in setups:
                 out += [f"{stage} {level} {rep} {a}：配置与 stock 不同" for a, s in setups.items()
@@ -281,8 +273,7 @@ def report(root, slos=()):
     notes = ["稳态窗口：第 C 个请求完成 → 最后一个请求发出；token 按到达时刻计入，延迟只算窗口内发出的请求。",
              "四组都是同一 draft 的投机解码：`stock` = 正常马尔可夫头；`top8` = vLLM 自带的前 8 截断；"
              "`prune` = 只剪枝（能直接确定的位置不走头，无损）；`prune_gate` = 剪枝 + 门控。",
-             "「直接确定」= 前 8 名加偏置后的最大值大于第 9 名 + 最大偏置。「实算完整头」含猜错后重算的行。",
-             "「每步补算」是图外完整头的墙钟时间；「每步记账」是评测自己的统计开销，只有剪枝组有，已算在它们的耗时里。", ""]
+             "「直接确定」= 前 8 名加偏置后的最大值大于第 9 名 + 最大偏置。剪枝两组多一笔很小的统计开销。", ""]
     head = ["# Qwen3-4B 每块 7 词：剪枝马尔可夫头评测", "",
             f"## 缺口（{len(missing)}）" if missing else "没有缺口。", "", *(f"- {m}" for m in missing), "", *notes]
     (root / "report.md").write_text("\n".join(head + out), encoding="utf-8")

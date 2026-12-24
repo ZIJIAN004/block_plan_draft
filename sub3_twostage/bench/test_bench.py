@@ -39,12 +39,10 @@ def test_counters_between_uses_differences():
 
 
 def test_head_between(tmp_path):
-    keys = ("slots", "certified", "closed", "open", "full_rows", "guess_wrong", "proposals", "repair_rounds", "syncs", "repair_s", "stats_s")
-    lines = [{"active": "gate"}] + [{"t": t, **dict(zip(keys, (100 * t, 70 * t, 10 * t, 20 * t, 25 * t, 5 * t, 2 * t, 3 * t, 4 * t, t, t)))} for t in range(5)]
+    lines = [{"active": "prune_gate"}] + [{"t": t, "certified": 70 * t, "closed": 10 * t, "open": 20 * t} for t in range(5)]
     (tmp_path / "s").write_text("\n".join(map(json.dumps, lines)))
     h = m.head_between(tmp_path / "s", 1, 3)
-    assert h["slots"] == 200 and (h["certified_rate"], h["gate_closed_rate"], h["open_rate"], h["full_row_rate"]) == (.7, .1, .2, .25)
-    assert h["repair_rounds_per_proposal"] == 1.5 and h["repair_s_per_proposal"] == .5 and h["guess_wrong_rate"] == .05
+    assert h == {"slots": 200, "certified_rate": .7, "closed_rate": .1, "open_rate": .2}
     assert m.head_between(tmp_path / "s", 4, 9) is None
 
 
@@ -113,7 +111,7 @@ def test_prompts_are_spread_over_the_sources():
     assert chosen == run.pick_prompts(prompts, 100)
 
 
-def fake_run(arm, level, rep, factor, audit=False):
+def fake_run(arm, level, rep, factor):
     def dist(x):
         return {k: x for k in ("mean", "p50", "p95", "p99")}
     c = int(level[1:]) if level[0] == "c" else None
@@ -127,12 +125,10 @@ def fake_run(arm, level, rep, factor, audit=False):
         window["running"] = {"mean": 5}
     window.update(accept_len=3.7, accept_rate=.5, accepted_tokens_per_s=80, accept_by_slot=[.9, .8, .7, .6, .5, .4, .3])
     if arm in rp.PRUNED:
-        window["head"] = {"slots": 1000, "closed": 100, "certified_rate": .7, "gate_closed_rate": .1, "open_rate": .2,
-                          "full_row_rate": .22, "guess_wrong_rate": .03, "repair_rounds_per_proposal": 1.2,
-                          "syncs_per_proposal": 3, "repair_s_per_proposal": .001, "stats_s_per_proposal": .0001, "guess_wrong": 30, "audit_certified_wrong": 0, "audit_closed_wrong": 40}
+        window["head"] = {"slots": 1000, "certified_rate": .7, "closed_rate": .1, "open_rate": .2}
     args = {"model": "m", "speculative_config": {"model": arm, "num_speculative_tokens": 7}}
     return {"arm": arm, "weights": "w", "vllm": "0.34.0", "engine_args": args, "max_tokens": 2048, "data": "d", "seed": 0,
-            "prune": {"audit": audit}, "level": level, "concurrency": c, "requests": 100, "failed": 0, "truncated": 1,
+            "prune": {"active": arm}, "level": level, "concurrency": c, "requests": 100, "failed": 0, "truncated": 1,
             "tokens": 5, "accept_len_all": 3.7, "window": window}
 
 
@@ -167,11 +163,10 @@ def test_report_names_every_gap(results):
         (results / path).write_text(json.dumps(data))
     edit("speed/r1/prune_gate/c8.json", lambda d: d["window"]["head"].update(certified_rate=None))
     edit("speed/r2/prune/c1.json", lambda d: d["engine_args"].update(max_num_seqs=8))
-    edit("speed/r3/prune/c1.json", lambda d: d["prune"].update(audit=True))
     edit("open/r1/stock/f0.5.json", lambda d: d.update(failed=2))
     (results / "speed/r2/top8/done").unlink()
     gaps = "\n".join(rp.report(results))
-    for text in ("speed c8 r1 prune_gate：缺 直接确定", "speed c1 r2 prune：配置与 stock 不同", "speed c1 r3 prune：测速时开着核对",
+    for text in ("speed c8 r1 prune_gate：缺 直接确定", "speed c1 r2 prune：配置与 stock 不同",
                  "open f0.5 r1 stock：2 个请求失败", "speed c64 r2 top8：没有结果"):
         assert text in gaps
 

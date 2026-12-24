@@ -173,13 +173,8 @@ def head_between(path, t_a, t_b):
     if len(win) < 2:
         return None
     d = {k: win[-1][k] - win[0][k] for k in win[0] if k != "t"}
-    if not d["slots"]:
-        return None
-    return {**d, "certified_rate": d["certified"] / d["slots"], "gate_closed_rate": d["closed"] / d["slots"],
-            "open_rate": d["open"] / d["slots"],  # slots the method sends to the full head
-            "full_row_rate": d["full_rows"] / d["slots"],  # rows computed, those redone after a wrong guess included
-            "guess_wrong_rate": d["guess_wrong"] / d["slots"],
-            **{f"{k}_per_proposal": d[k] / d["proposals"] for k in ("repair_rounds", "syncs", "repair_s", "stats_s")}}
+    slots = d["certified"] + d["closed"] + d["open"]
+    return {"slots": slots, **{f"{k}_rate": d[k] / slots for k in ("certified", "closed", "open")}} if slots else None
 
 
 def summarize(rows, samples, gpu_rows, ramp, stats_path=None, arrival_rate=None):
