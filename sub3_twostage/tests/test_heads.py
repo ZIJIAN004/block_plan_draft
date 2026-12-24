@@ -8,6 +8,8 @@ import unittest
 import torch
 
 from tsd.heads import HEADS, W1_STD, SeqHead, unit_rms
+from tsd.train import block_loss
+from tsd.train_heads import until_miss
 
 B, N, H, V, R = 5, 4, 16, 32, 8
 
@@ -66,6 +68,18 @@ class HeadsTest(unittest.TestCase):
             for other, want in ((head(p2, h), moved_tok[kind]), (head(prev, h2), moved_h[kind])):
                 got = [int((other[:, i] - out[:, i]).abs().max().item() > 1e-6) for i in range(N)]
                 self.assertEqual(got, want, kind)
+
+    def test_until_miss_trains_nothing_after_the_first_miss(self):
+        y = torch.tensor([[1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4]])
+        top = torch.tensor([[1, 2, 9, 4], [9, 2, 3, 4], [1, 2, 3, 4], [1, 2, 3, 4]])
+        valid = torch.ones(4, 4, dtype=torch.bool)
+        valid[3, 2:] = False                    # the response ends inside the last block
+        one_hot = lambda t: torch.nn.functional.one_hot(t, V).float() * 5
+        logits = one_hot(top).requires_grad_()
+        w = until_miss(logits, one_hot(y), valid)
+        self.assertEqual(w.int().tolist(), [[1, 1, 1, 0], [1, 0, 0, 0], [1, 1, 1, 1], [1, 1, 0, 0]])
+        block_loss(logits, one_hot(y), y, w, 0.0, 0.1, 0.9)[0].backward()
+        self.assertTrue(torch.equal(logits.grad.abs().sum(-1) > 0, w))
 
 
 if __name__ == "__main__":

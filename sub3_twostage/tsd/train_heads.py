@@ -6,7 +6,10 @@
 The target and the stage-1 backbone are frozen and run once per response; each head then takes its
 own loss, optimizer, learning-rate schedule and early stop. Loss, data order, anchors and defaults
 are those of ``tsd.train --stage 2``, so ``vanilla`` repeats that run and serves as the control.
-Every head starts from the same W1. Each ``<out>/<head>/best.pt`` holds that head's best weights;
+Every head starts from the same W1, or from the ``best.pt`` of an earlier run with --init-heads.
+With --until-miss a block is trained only up to and including the first slot the head itself gets
+wrong (top-1 against the target's), all with equal weight: greedy drafting discards the rest.
+Each ``<out>/<head>/best.pt`` holds that head's best weights;
 ``<out>/last.pt`` holds everything needed for --resume and is written after every epoch.
 """
 
@@ -27,6 +30,7 @@ from .dataset import ResponseDataset, collate_single
 from .heads import HEADS, SeqHead
 from .train import (LRControl, accepted, block_loss, build, draft_config, gate_label, load_weights, pick_anchors, slots,
                     target_features)
+from .whitebox import _alive
 
 
 class Run:
@@ -60,6 +64,12 @@ class Run:
         self.ctl.load_state_dict(st["ctl"])
         self.best, self.best_step, self.steps = st["best"], st["best_step"], st["steps"]
         self.win = st.get("win", [])
+
+
+@torch.no_grad()
+def until_miss(logits, t_logits, valid):
+    """The valid slots up to and including the first one whose top-1 misses the target's."""
+    return _alive(logits.argmax(-1), t_logits.argmax(-1), valid)[0] & valid
 
 
 @torch.no_grad()
@@ -107,6 +117,9 @@ def main() -> None:
     ap.add_argument("--train", type=Path, required=True)
     ap.add_argument("--val", type=Path, required=True)
     ap.add_argument("--init-from", type=Path, required=True, help="stage-1 checkpoint (backbone)")
+    ap.add_argument("--init-heads", type=Path, help="start each head from <dir>/<head>/best.pt")
+    ap.add_argument("--until-miss", action="store_true",
+                    help="no loss after the head's first wrong slot; replaces the --gamma decay")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--resume", type=Path, help="a last.pt of this run")
     ap.add_argument("--heads", default=",".join(HEADS))
@@ -149,6 +162,9 @@ def main() -> None:
     load_weights(draft, args.init_from, markov=False)
     draft.requires_grad_(False)
     runs = [Run(name, draft, args) for name in names]
+    if args.init_heads:
+        for r in runs:
+            r.head.load_state_dict(torch.load(args.init_heads / r.name / "best.pt", map_location="cpu")["head"])
 
     train_set = ResponseDataset(args.train, tok, max_seq_len=args.max_seq_len)
     val_set = ResponseDataset(args.val, tok, max_seq_len=args.max_seq_len)
@@ -195,6 +211,9 @@ def main() -> None:
     def finished() -> bool:
         return all(r.ctl.stop for r in runs) or (args.max_steps > 0 and step >= args.max_steps)
 
+    if args.init_heads and not args.resume:
+        validate(0)                             # must reproduce the score of the loaded heads
+    gamma = 0.0 if args.until_miss else args.gamma
     t0, last_val = time.time(), step
     for epoch in range(start_epoch, args.max_epochs):
         if finished():
@@ -210,9 +229,10 @@ def main() -> None:
                 for r in live:                  # backward head by head, so only one graph is alive
                     with torch.autocast("cuda", dtype=torch.bfloat16):
                         logits = base + r.head(ids[pos], h).float()
-                    loss, ce, tv = block_loss(logits, t_logits, ref, valid, args.gamma, args.ce_weight, args.tv_weight)
+                    w = until_miss(logits, t_logits, valid) if args.until_miss else valid
+                    loss, ce, tv = block_loss(logits, t_logits, ref, w, gamma, args.ce_weight, args.tv_weight)
                     (loss / args.grad_accum).backward()
-                    r.win.append((loss.item(), ce, tv))
+                    r.win.append((loss.item(), ce, tv, (w.sum() / valid.sum().clamp_min(1)).item()))
                     del logits, loss
             if (i + 1) % args.grad_accum and i + 1 != len(loader):
                 continue
@@ -222,13 +242,13 @@ def main() -> None:
                 for r in live:
                     if not r.win:
                         continue
-                    l, c, t = (sum(x) / len(r.win) for x in zip(*r.win))
+                    l, c, t, u = (sum(x) / len(r.win) for x in zip(*r.win))
                     r.win = []
-                    rec = dict(type="train", head=r.name, epoch=epoch, step=step, loss=l, ce=c, tv=t,
+                    rec = dict(type="train", head=r.name, epoch=epoch, step=step, loss=l, ce=c, tv=t, used=u,
                                gnorm=gnorm[r.name], lr=r.opt.param_groups[0]["lr"], sec=time.time() - t0,
                                mem_gb=torch.cuda.max_memory_allocated() / 2**30)
                     log.write(json.dumps(rec) + "\n")
-                    print(f"{r.name:8s} epoch={epoch} step={step} loss={l:.4f} ce={c:.3f} tv={t:.3f} "
+                    print(f"{r.name:8s} epoch={epoch} step={step} loss={l:.4f} ce={c:.3f} tv={t:.3f} used={u:.3f} "
                           f"gnorm={rec['gnorm']:.4f} lr={rec['lr']:.2e} {rec['sec']:.0f}s mem={rec['mem_gb']:.1f}GB",
                           flush=True)
                 log.flush()
