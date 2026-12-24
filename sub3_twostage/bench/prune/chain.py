@@ -39,13 +39,13 @@ class Head:
 @contextmanager
 def exact_float32():
     """The bounds below assume true float32 products: no TF32, no autocast, whatever the engine has switched on."""
-    tf32 = torch.backends.cuda.matmul.allow_tf32
-    torch.backends.cuda.matmul.allow_tf32 = False
+    precision = torch.get_float32_matmul_precision()  # also holds what allow_tf32 was set to
+    torch.set_float32_matmul_precision("highest")
     try:
         with torch.autocast("cuda", enabled=False), torch.autocast("cpu", enabled=False):
             yield
     finally:
-        torch.backends.cuda.matmul.allow_tf32 = tf32
+        torch.set_float32_matmul_precision(precision)
 
 
 @torch.no_grad()

@@ -177,15 +177,25 @@ def test_kernels_skip_the_blocks_that_cannot_win_and_no_others():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
-def test_bounds_do_not_depend_on_tf32():
+@pytest.mark.parametrize("switch", ["allow_tf32", "medium"])
+def test_bounds_do_not_depend_on_tf32(switch):
+    from bench.prune import kernels
     head, _, _ = world(0, vocab=4096, device="cuda")
-    old = torch.backends.cuda.matmul.allow_tf32
+    bound = kernels.Tables(head).bound
+    x = torch.randn(512, 512, device="cuda")  # unlike bfloat16 weights, these lose bits in TF32
+    exact = x @ x
+    old = torch.get_float32_matmul_precision()
     try:
-        torch.backends.cuda.matmul.allow_tf32 = True
+        if switch == "medium":
+            torch.set_float32_matmul_precision("medium")
+        else:
+            torch.backends.cuda.matmul.allow_tf32 = True
+        assert not torch.equal(x @ x, exact)  # the switch is on
         assert torch.equal(chain.compute_mumax(head.w1, head.w2), head.mumax)
-        assert torch.backends.cuda.matmul.allow_tf32
+        assert torch.equal(kernels.Tables(head).bound, bound)
+        assert torch.backends.cuda.matmul.allow_tf32  # and is left as it was
     finally:
-        torch.backends.cuda.matmul.allow_tf32 = old
+        torch.set_float32_matmul_precision(old)
 
 
 def test_gate_matches_micro_gate():
