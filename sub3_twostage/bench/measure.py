@@ -188,7 +188,8 @@ def summarize(rows, samples, gpu_rows, ramp, stats_path=None, arrival_rate=None)
     good = [r for r in rows if "error" not in r]
     marks = sorted(r["start"] if arrival_rate else r["end"] for r in good)
     out = {"requests": len(rows), "failed": len(rows) - len(good),
-           "truncated": sum(r["finish"] == "length" for r in good), "tokens": sum(len(r["tokens"]) for r in good)}
+           "truncated": sum(r["finish"] == "length" for r in good), "tokens": sum(len(r["tokens"]) for r in good),
+           "accept_len_all": counters_between(samples, float("-inf"), float("inf")).get("accept_len")}
     t_b = max((r["start"] for r in rows), default=0)
     if len(marks) < ramp or marks[ramp - 1] >= t_b:
         return {**out, "window": None}

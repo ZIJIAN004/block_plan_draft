@@ -20,6 +20,7 @@ MIN_WINDOW_S = 10
 
 # name -> (path in the level's json, heading, digits, factor)
 METRICS = {
+    "accept_all": ("accept_len_all", "接受长度（整档请求）", 3, 1),
     "accept_len": ("window.accept_len", "接受长度", 3, 1), "accept_rate": ("window.accept_rate", "接受率 %", 1, 100),
     "tok_s": ("window.tokens_per_s", "token/秒", 0, 1), "req_s": ("window.requests_per_s", "请求/秒", 2, 1),
     "tpot_p50": ("window.tpot.p50", "TPOT P50 ms", 2, 1e3), "tpot_p95": ("window.tpot.p95", "TPOT P95 ms", 2, 1e3),

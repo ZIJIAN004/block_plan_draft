@@ -133,7 +133,7 @@ def fake_run(arm, level, rep, factor, audit=False):
     args = {"model": "m", "speculative_config": {"model": arm, "num_speculative_tokens": 7}}
     return {"arm": arm, "weights": "w", "vllm": "0.34.0", "engine_args": args, "max_tokens": 2048, "data": "d", "seed": 0,
             "prune": {"audit": audit}, "level": level, "concurrency": c, "requests": 100, "failed": 0, "truncated": 1,
-            "tokens": 5, "window": window}
+            "tokens": 5, "accept_len_all": 3.7, "window": window}
 
 
 @pytest.fixture
