@@ -3,7 +3,7 @@
 At slot k the full head picks argmax_v base[v] + W1[prev]·W2[v] over the whole draft vocabulary. The probe scores only
 the backbone's top 8 and bounds every other token by z9 + mumax[prev], mumax[x] = max_v W1[x]·W2[v]:
   certified  best top-8 score > bound: the full head must pick the same token, no full head needed (lossless)
-  closed     not certified, gate says the head is not worth it: keep the backbone's argmax (gate mode only, lossy)
+  closed     not certified, gate says the head is not worth it: keep the backbone's argmax (prune_gate only, lossy)
   open       everything else: the full head decides
 The certificate compares the bound with the best corrected top-8 score, whichever of the 8 holds it. tsd/whitebox.py's
 feasible() certifies only when the backbone's top-1 stays the winner, a subset of these slots.

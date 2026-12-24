@@ -125,12 +125,11 @@ def fake_run(arm, level, rep, factor, audit=False):
     if level[0] == "f":
         window.update(arrival_rate=1.0, keeps_up=True)
         window["running"] = {"mean": 5}
-    if arm != "ar":
-        window.update(accept_len=3.7, accept_rate=.5, accepted_tokens_per_s=80, accept_by_slot=[.9, .8, .7, .6, .5, .4, .3])
-    if arm in ("bound", "gate"):
+    window.update(accept_len=3.7, accept_rate=.5, accepted_tokens_per_s=80, accept_by_slot=[.9, .8, .7, .6, .5, .4, .3])
+    if arm in rp.PRUNED:
         window["head"] = {"slots": 1000, "closed": 100, "certified_rate": .7, "gate_closed_rate": .1, "open_rate": .2,
                           "full_row_rate": .22, "guess_wrong": 30, "audit_certified_wrong": 0, "audit_closed_wrong": 40}
-    args = {"model": "m", "speculative_config": None if arm == "ar" else {"model": arm, "num_speculative_tokens": 7}}
+    args = {"model": "m", "speculative_config": {"model": arm, "num_speculative_tokens": 7}}
     return {"arm": arm, "draft": arm, "vllm": "0.34.0", "engine_args": args, "max_tokens": 2048, "data": "d", "seed": 0,
             "prune": {"audit": audit}, "level": level, "concurrency": c, "requests": 100, "failed": 0, "truncated": 1,
             "tokens": 5, "window": window}
@@ -145,16 +144,15 @@ def results(tmp_path):
         if rows:
             with gzip.open(folder / f"{level}.requests.jsonl.gz", "wt") as f:
                 f.writelines(json.dumps(r) + "\n" for r in rows)
-    factor = {"ar": .4, "stock": 1, "stock_ft": 1.02, "top8": 1.05, "off": .9, "bound": 1.1, "gate": 1.2, "stock_b": 1}
+    factor = {"stock": 1, "top8": 1.05, "prune": 1.1, "prune_gate": 1.2, "stock_b": 1}
     for arm, f in factor.items():
-        tokens = [1, 2, 9] if arm == "gate" else [1, 2, 3]
+        tokens = [1, 2, 9] if arm == "prune_gate" else [1, 2, 3]
         rows = [{"id": i, "source": "math", "tokens": tokens, "text": "so \\boxed{\\frac{1}{2}}"} for i in range(4)]
         save(tmp_path / "quality" / arm, "quality", fake_run(arm, "c16", 0, f, audit=True), rows)
         for rep in (1, 2, 3):
             if arm != "stock_b":
                 for level in ("c1", "c8", "c64"):
                     save(tmp_path / f"speed/r{rep}/{arm}", level, fake_run(arm, level, rep, f))
-            if arm in rp.OPEN_ARMS:
                 save(tmp_path / f"open/r{rep}/{arm}", "f0.5", fake_run(arm, "f0.5", rep, f))
     return tmp_path
 
@@ -163,9 +161,9 @@ def test_report_complete(results):
     assert rp.report(results) == []
     text = (results / "report.md").read_text(encoding="utf-8")
     assert "没有缺口" in text and "+20.0%（+20.0% ~ +20.0%，更好）" in text and "-16.7%（-16.7% ~ -16.7%，更好）" in text
-    assert "| gate | stock | 4 | 0.0% | 2 | 4/4 |" in text and "None" not in text
-    assert (results / "curves.svg").read_text().count("<polyline") == 7
-    assert len((results / "levels.csv").read_text().splitlines()) == 1 + 7 * 9 + 4 * 3
+    assert "| prune_gate | 4 | 0.0% | 2 | 4/4 |" in text and "None" not in text
+    assert (results / "curves.svg").read_text().count("<polyline") == 4
+    assert len((results / "levels.csv").read_text().splitlines()) == 1 + 4 * 9 + 4 * 3
 
 
 def test_report_names_every_gap(results):
@@ -173,16 +171,16 @@ def test_report_names_every_gap(results):
         data = json.loads((results / path).read_text())
         change(data)
         (results / path).write_text(json.dumps(data))
-    edit("speed/r1/gate/c8.json", lambda d: d["window"]["head"].update(certified_rate=None))
-    edit("speed/r2/bound/c1.json", lambda d: d["engine_args"].update(max_num_seqs=8))
-    edit("speed/r3/bound/c1.json", lambda d: d["prune"].update(audit=True))
+    edit("speed/r1/prune_gate/c8.json", lambda d: d["window"]["head"].update(certified_rate=None))
+    edit("speed/r2/prune/c1.json", lambda d: d["engine_args"].update(max_num_seqs=8))
+    edit("speed/r3/prune/c1.json", lambda d: d["prune"].update(audit=True))
     edit("open/r1/stock/f0.5.json", lambda d: d.update(failed=2))
-    edit("quality/gate/quality.json", lambda d: d["window"]["head"].update(audit_certified_wrong=3))
-    (results / "speed/r2/off/done").unlink()
-    (results / "quality/ar/done").unlink()
+    edit("quality/prune_gate/quality.json", lambda d: d["window"]["head"].update(audit_certified_wrong=3))
+    (results / "speed/r2/top8/done").unlink()
+    (results / "quality/stock_b/done").unlink()
     gaps = "\n".join(rp.report(results))
-    for text in ("speed c8 r1 gate：缺 直接确定", "speed c1 r2 bound：配置与 stock 不同", "speed c1 r3 bound：测速时开着核对",
-                 "open f0.5 r1 stock：2 个请求失败", "实现有错", "speed c64 r2 off：没有结果", "quality ar：没有结果"):
+    for text in ("speed c8 r1 prune_gate：缺 直接确定", "speed c1 r2 prune：配置与 stock 不同", "speed c1 r3 prune：测速时开着核对",
+                 "open f0.5 r1 stock：2 个请求失败", "实现有错", "speed c64 r2 top8：没有结果", "quality stock_b：没有结果"):
         assert text in gaps
 
 

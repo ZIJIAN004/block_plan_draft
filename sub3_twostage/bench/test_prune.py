@@ -41,7 +41,7 @@ def full_walk(head, base, prev0):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("scale", [0.0, 0.1, 0.4, 1.5])
-def test_bound_equals_full_head(dtype, scale):
+def test_prune_equals_full_head(dtype, scale):
     rates = []
     for seed in range(8):
         head, base, prev0 = world(seed, dtype, scale)
@@ -176,28 +176,23 @@ def test_hook_equals_stock_vllm(num_reqs, monkeypatch, tmp_path):
     batch = SimpleNamespace(num_reqs=num_reqs)
     for seed in range(4):
         stock = speculator(None, seed, monkeypatch, tmp_path)[0].propose(batch).clone()
-        assert torch.equal(speculator("bound", seed, monkeypatch, tmp_path)[0].propose(batch), stock)
+        assert torch.equal(speculator("prune", seed, monkeypatch, tmp_path)[0].propose(batch), stock)
     line = json.loads((tmp_path / "s.jsonl").read_text().splitlines()[-1])
     assert line["slots"] == num_reqs * N and line["audit_certified_wrong"] == 0
-
-
-def test_hook_off_is_the_backbone(monkeypatch, tmp_path):
-    s, head, base = speculator("off", 0, monkeypatch, tmp_path)
-    assert torch.equal(s.propose(SimpleNamespace(num_reqs=6)), head.to_target(base.argmax(-1)))
 
 
 def test_hook_refuses_sampled_drafts(monkeypatch, tmp_path):
     from bench.prune import hook
     s = speculator(None, 0, monkeypatch, tmp_path)[0]
-    hook.patch(type(s), "bound")
+    hook.patch(type(s), "prune")
     s.draft_logits = object()
     with pytest.raises(RuntimeError, match="not greedy"):
         s.load_model(None)
 
 
 @pytest.mark.parametrize("env, code, text", [
-    ({"MARKOV_GATE_MODE": "bound"}, 0, "patched=True"), ({}, 0, "patched=False"),
-    ({"MARKOV_GATE_MODE": "gate"}, 3, "needs MARKOV_GATE_CKPT"), ({"MARKOV_GATE_MODE": "x"}, 3, "unknown")])
+    ({"MARKOV_GATE_MODE": "prune"}, 0, "patched=True"), ({}, 0, "patched=False"),
+    ({"MARKOV_GATE_MODE": "prune_gate"}, 3, "needs MARKOV_GATE_CKPT"), ({"MARKOV_GATE_MODE": "x"}, 3, "unknown")])
 def test_bootstrap_patches_the_real_module_or_stops(env, code, text):
     pytest.importorskip("vllm")
     repo = Path(__file__).resolve().parents[1]

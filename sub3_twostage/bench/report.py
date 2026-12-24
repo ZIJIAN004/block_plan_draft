@@ -15,10 +15,8 @@ import sys
 from pathlib import Path
 from statistics import mean
 
-ARMS = ["ar", "stock", "stock_ft", "stock_b", "top8", "off", "bound", "gate"]
-OPEN_ARMS = ["stock", "stock_ft", "bound", "gate"]
-BASELINES = ["stock", "stock_ft"]
-PRUNED = ("bound", "gate")
+ARMS = ["stock", "top8", "prune", "prune_gate"]  # quality also has stock_b, stock run again
+PRUNED = ("prune", "prune_gate")
 TTFT_LIMIT_MS = 1000
 MIN_WINDOW_S = 10
 
@@ -45,7 +43,6 @@ METRICS = {
     "preempt": ("window.preemptions", "抢占", 0, 1), "failed": ("failed", "失败", 0, 1),
     "truncated": ("truncated", "到长度上限", 0, 1), "window_s": ("window.seconds", "窗口 s", 0, 1),
 }
-SPEC = {"accept_len", "accept_rate", "accepted_s"}
 HEAD = {"certified", "closed", "open", "full_rows"}
 LOWER_IS_BETTER = {"tpot_p95", "ttft_p95", "e2e_p95", "step_ms"}
 
@@ -94,9 +91,9 @@ def change(runs, base, metric):
 def setup(run):
     """What the arms of one level must share; the drafter is the only thing that may differ."""
     args = {k: v for k, v in run["engine_args"].items() if k != "speculative_config"}
-    block = (run["engine_args"].get("speculative_config") or {}).get("num_speculative_tokens")
-    return json.dumps([args, run["vllm"], run["max_tokens"], run["data"], run["requests"], run["concurrency"],
-                       (run["window"] or {}).get("arrival_rate"), run["seed"]], sort_keys=True), block
+    block = run["engine_args"]["speculative_config"]["num_speculative_tokens"]
+    return json.dumps([args, block, run["vllm"], run["max_tokens"], run["data"], run["requests"], run["concurrency"],
+                       (run["window"] or {}).get("arrival_rate"), run["seed"]], sort_keys=True)
 
 
 def check(runs, arms, levels, reps, stage):
@@ -115,10 +112,10 @@ def check(runs, arms, levels, reps, stage):
                     out.append(f"{where}：没有稳态窗口")
                     continue
                 lacking = [METRICS[m][1] for m in METRICS if value(run, m) is None
-                           and not (m in SPEC and a == "ar") and not (m in HEAD and a not in PRUNED)]
+                           and not (m in HEAD and a not in PRUNED)]
                 if lacking:
                     out.append(f"{where}：缺 {'、'.join(lacking)}")
-                if a != "ar" and not window.get("accept_by_slot"):
+                if not window.get("accept_by_slot"):
                     out.append(f"{where}：缺逐位置接受率")
                 if run["failed"]:
                     out.append(f"{where}：{run['failed']} 个请求失败")
@@ -130,8 +127,8 @@ def check(runs, arms, levels, reps, stage):
                     out.append(f"{where}：测速时开着核对，数字无效")
             setups = {a: setup(r) for a, r in here.items()}
             if "stock" in setups:
-                out += [f"{stage} {level} {rep} {a}：配置与 stock 不同" for a, (s, block) in setups.items()
-                        if s != setups["stock"][0] or (a != "ar" and block != setups["stock"][1])]
+                out += [f"{stage} {level} {rep} {a}：配置与 stock 不同" for a, s in setups.items()
+                        if s != setups["stock"]]
     for a in arms:
         used = {json.dumps([r["draft"], r["prune"].get("gate")]) for (arm, _), v in runs.items() if arm == a
                 for r in v.values()}
@@ -148,9 +145,9 @@ def main_table(runs, arms, levels, first):
 
 def change_tables(runs, arms, levels, first, metrics):
     out = []
-    for base in BASELINES:
+    for i, base in enumerate(ARMS[:-1]):  # against stock, then what each further step adds
         rows = [[level, a, *(change(runs[a, level], runs[base, level], m) for m in metrics)]
-                for level in levels for a in arms if a != base and (a, level) in runs and (base, level) in runs]
+                for level in levels for a in ARMS[i + 1:] if (a, level) in runs and (base, level) in runs]
         if rows:
             out += [f"相对 `{base}`（同一轮配对；均值，最小 ~ 最大；3 轮同向才下结论）", "",
                     *table([first, "方法", *(METRICS[m][1] for m in metrics)], rows)]
@@ -251,11 +248,10 @@ def quality(root, arms):
             missing.append(f"quality {a}：{runs[a]['failed']} 个请求失败")
     rows = []
     for a in runs:
-        for ref in ("ar", "stock"):
-            if a != ref and ref in outputs and (c := compare_outputs(outputs[a], outputs[ref])):
-                rows.append([a, ref, str(c["n"]), f"{c['same'] / c['n']:.1%}", fmt(c["first"], 0),
-                             f"{c['same_answers']}/{c['answers']}", f"{c['length']:.3f}", str(runs[a]["truncated"])])
-    out = table(["方法", "对照", "条数", "逐 token 相同", "首个分歧位置（中位）", "数学答案相同", "总长度比", "到长度上限"], rows)
+        if a != "stock" and "stock" in outputs and (c := compare_outputs(outputs[a], outputs["stock"])):
+            rows.append([a, str(c["n"]), f"{c['same'] / c['n']:.1%}", fmt(c["first"], 0),
+                         f"{c['same_answers']}/{c['answers']}", f"{c['length']:.3f}", str(runs[a]["truncated"])])
+    out = table(["与 stock 比", "条数", "逐 token 相同", "首个分歧位置（中位）", "数学答案相同", "总长度比", "到长度上限"], rows)
     rows = []
     for a in PRUNED:
         if a in runs:
@@ -282,7 +278,7 @@ def curves(runs, arms, levels):
     w, h, left, bottom = 760, 460, 70, 50
     top_x, top_y = 1.05 * max(p[0] for p in points), 1.05 * max(p[1] for p in points)
     xy = lambda p: (left + p[0] / top_x * (w - left - 130), h - bottom - p[1] / top_y * (h - bottom - 20))  # noqa: E731
-    color = dict(zip(ARMS, ["#888", "#1f5fbf", "#0a9ba8", "#1f5fbf", "#b07d00", "#8a5cc2", "#2b8a3e", "#d1322d"]))
+    color = dict(zip(ARMS, ["#1f5fbf", "#b07d00", "#2b8a3e", "#d1322d"]))
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" font-family="sans-serif" font-size="12">',
            f'<rect width="{w}" height="{h}" fill="#fff"/>']
     for i in range(6):
@@ -308,12 +304,11 @@ def report(root, slos=()):
     speed, opened = load_stage(root, "speed", "c"), load_stage(root, "open", "f")
     by_load = lambda x: float(x[1:])  # noqa: E731
     out, missing = [], []
-    expected = [a for a in ARMS if a != "stock_b"]
     levels = sorted({c for _, c in speed}, key=by_load)
     reps = sorted({r for v in speed.values() for r in v})
     if len(reps) < 3:
         missing.append(f"speed：只有 {len(reps)} 轮，至少要 3 轮才能下结论")
-    missing += check(speed, expected, levels, reps, "speed") if speed else []
+    missing += check(speed, ARMS, levels, reps, "speed") if speed else []
     arms = ordered(a for a, _ in speed)
     if speed:
         changes = ("tok_s", "tpot_p95", "ttft_p95", "e2e_p95", "step_ms", "accept_len")
@@ -329,7 +324,7 @@ def report(root, slos=()):
     if opened:
         rates = sorted({c for _, c in opened}, key=by_load)
         open_reps = sorted({r for v in opened.values() for r in v})
-        missing += check(opened, OPEN_ARMS, rates, open_reps, "open")
+        missing += check(opened, ARMS, rates, open_reps, "open")
         if len(open_reps) < 3:
             missing.append(f"open：只有 {len(open_reps)} 轮")
         arms_open = ordered(a for a, _ in opened)
@@ -341,13 +336,13 @@ def report(root, slos=()):
                 *main_table(opened, arms_open, rates, "到达率")]
     else:
         missing.append("open：没有结果")
-    text, lacking = quality(root, expected)
+    text, lacking = quality(root, ARMS)
     missing += lacking
     out += ["## 4. 输出是否一致", "", "贪心解码理论上各方法输出相同；`stock_b` 是同一配置再跑一次，它与 `stock` 的差别就是噪声。"
-            "数据没有标准答案，数学题比的是与对照的最终答案是否一致。", "", *text]
+            "数据没有标准答案，数学题比的是与 `stock` 的最终答案是否一致。", "", *text]
     notes = ["稳态窗口：第 C 个请求完成 → 最后一个请求发出；token 按到达时刻计入，延迟只算窗口内发出的请求。",
-             "`stock` = 同一 draft 走原版完整头；`stock_ft` = 不带门控训练的最好 draft；`top8` = vLLM 自带的前 8 截断；"
-             "`off` = 不用马尔可夫头；`bound` = 只跳过能直接确定的位置；`gate` = 再加门控。",
+             "四组都是同一 draft 的投机解码：`stock` = 正常马尔可夫头；`top8` = vLLM 自带的前 8 截断；"
+             "`prune` = 只剪枝（能直接确定的位置不走头，无损）；`prune_gate` = 剪枝 + 门控。",
              "「直接确定」= 前 8 名加偏置后的最大值大于第 9 名 + 最大偏置。「实算完整头」含猜错后重算的行。", ""]
     head = ["# Qwen3-4B 每块 7 词：剪枝马尔可夫头评测", "",
             f"## 缺口（{len(missing)}）" if missing else "没有缺口。", "", *(f"- {m}" for m in missing), "", *notes]

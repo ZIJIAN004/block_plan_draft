@@ -1,6 +1,6 @@
 """One arm, one engine load, several load levels. vLLM runs in this process (AsyncLLM): no server, no port.
 
-Usage (compare.sh calls it): python -m bench.run --arm gate --draft <dir> --out <dir> --levels 1 2 4 [--rates f0.5=3.1] [--quality]
+Usage (compare.sh calls it): python -m bench.run --arm prune_gate --draft <dir> --out <dir> --levels 1 2 4 [--rates f0.5=3.1] [--quality]
 Writes <out>/c<level>.json, <out>/f<fraction>.json or <out>/quality.json, each with a .requests.jsonl next to it.
 """
 from __future__ import annotations
@@ -33,12 +33,10 @@ def pick_prompts(prompts, n):
 
 
 def engine_args(args):
-    out = {"model": args.target, "dtype": "bfloat16", "seed": 0, "max_model_len": 4096, "max_num_seqs": args.max_num_seqs,
-           "max_num_batched_tokens": 16384, "gpu_memory_utilization": args.gpu_memory_utilization,
-           "enable_prefix_caching": False, "generation_config": "vllm", "disable_log_stats": False}
-    if args.arm != "ar":
-        out["speculative_config"] = {"method": "dspark", "model": args.draft, "num_speculative_tokens": args.block}
-    return out
+    return {"model": args.target, "dtype": "bfloat16", "seed": 0, "max_model_len": 4096, "max_num_seqs": args.max_num_seqs,
+            "max_num_batched_tokens": 16384, "gpu_memory_utilization": args.gpu_memory_utilization,
+            "enable_prefix_caching": False, "generation_config": "vllm", "disable_log_stats": False,
+            "speculative_config": {"method": "dspark", "model": args.draft, "num_speculative_tokens": args.block}}
 
 
 async def main(args):
@@ -72,8 +70,7 @@ async def main(args):
         header = json.loads(Path(stats).read_text(encoding="utf-8").splitlines()[0])
         if header["active"] != mode:
             raise RuntimeError(f"wanted {mode}, the engine runs {header}")
-    head_stats = stats if mode in ("bound", "gate") else None
-    meta = {"arm": args.arm, "draft": args.draft if args.arm != "ar" else None, "vllm": vllm.__version__,
+    meta = {"arm": args.arm, "draft": args.draft, "vllm": vllm.__version__,
             "engine_args": kwargs, "max_tokens": args.max_tokens, "data": args.data, "prune": header, "seed": args.seed}
 
     await load(lambda p: generate(p, 128), pick_prompts(prompts, 64), 32)  # kernels compiled, clocks up
@@ -86,7 +83,7 @@ async def main(args):
             rows = await load(generate, chosen, concurrency, arrivals)
             seconds = time.perf_counter() - t0
         out = {**meta, "level": name, "concurrency": concurrency, "seconds": seconds,
-               **summarize(rows, metrics.rows, gpu.rows, ramp, head_stats, rate)}
+               **summarize(rows, metrics.rows, gpu.rows, ramp, stats, rate)}
         with gzip.open(Path(args.out) / f"{name}.requests.jsonl.gz", "wt", encoding="utf-8") as f:
             f.writelines(json.dumps(r) + "\n" for r in rows)
         (Path(args.out) / f"{name}.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
