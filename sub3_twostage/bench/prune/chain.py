@@ -15,6 +15,7 @@ The result equals the slot-by-slot walk exactly.
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Callable
 
@@ -154,12 +155,15 @@ def _previous(head, d, b, k):
 
 
 def repair(head, d):
-    """Decide the open slots with the full head. Returns (full-head rows computed, rounds, host syncs)."""
+    """Decide the open slots with the full head. Returns (full-head rows computed, rounds, host syncs, seconds).
+    The seconds start when the first sync returns: before that the host only waits for the graph."""
     settled = torch.zeros_like(d.open)
     rows = rounds = syncs = 0
+    start = None
     while True:
         b, k = (d.open & ~settled).nonzero(as_tuple=True)
         syncs += 1
+        start = start or time.perf_counter()
         if len(b) == 0:
             break
         rounds, rows = rounds + 1, rows + len(b)
@@ -181,7 +185,7 @@ def repair(head, d):
                 getattr(d, name)[index] = getattr(part, name)
         if min(host) >= n:
             break
-    return rows, rounds, syncs
+    return rows, rounds, syncs, time.perf_counter() - start
 
 
 def count(head, d, guesses, audit=False):

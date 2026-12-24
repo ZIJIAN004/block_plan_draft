@@ -62,7 +62,8 @@ async def main(args):
     async def generate(prompt, max_tokens=args.max_tokens):
         params = SamplingParams(temperature=0, max_tokens=max_tokens, output_kind=RequestOutputKind.DELTA)
         async for out in engine.generate({"prompt_token_ids": prompt["ids"]}, params, f"r{next(counter)}"):
-            yield list(out.outputs[0].token_ids), out.outputs[0].text, out.outputs[0].finish_reason
+            one, times = out.outputs[0], out.metrics
+            yield list(one.token_ids), one.text, one.finish_reason, times.scheduled_ts - times.queued_ts
 
     stats, mode = os.environ.get("MARKOV_GATE_STATS"), os.environ.get("MARKOV_GATE_MODE")
     header = {}
@@ -70,7 +71,7 @@ async def main(args):
         header = json.loads(Path(stats).read_text(encoding="utf-8").splitlines()[0])
         if header["active"] != mode:
             raise RuntimeError(f"wanted {mode}, the engine runs {header}")
-    meta = {"arm": args.arm, "draft": args.draft, "vllm": vllm.__version__,
+    meta = {"arm": args.arm, "weights": str((Path(args.draft) / "model.safetensors").resolve()), "vllm": vllm.__version__,
             "engine_args": kwargs, "max_tokens": args.max_tokens, "data": args.data, "prune": header, "seed": args.seed}
 
     await load(lambda p: generate(p, 128), pick_prompts(prompts, 64), 32)  # kernels compiled, clocks up

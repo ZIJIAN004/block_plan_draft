@@ -45,7 +45,7 @@ def test_prune_equals_full_head(dtype, scale):
     rates = []
     for seed in range(8):
         head, base, prev0 = world(seed, dtype, scale)
-        d, guesses, (rows, _, _) = draft(head, base, prev0)
+        d, guesses, (rows, *_) = draft(head, base, prev0)
         assert torch.equal(d.toks, full_walk(head, base, prev0))
         c = dict(zip(chain.COUNTERS, chain.count(head, d, guesses, audit=True).tolist()))
         assert c["certified"] + c["open"] == c["slots"] == 6 * N and c["closed"] == 0
@@ -68,7 +68,7 @@ def test_winner_need_not_be_the_backbone_top1():
     head.__post_init__()
     base.fill_(0.0)
     base[..., 3], base[..., 7] = 10.0, 9.0
-    d, _, (rows, _, _) = draft(head, base, prev0)
+    d, _, (rows, *_) = draft(head, base, prev0)
     assert (d.toks == 7).all() and d.certified.all() and rows == 0
 
 

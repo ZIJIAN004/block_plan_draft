@@ -36,14 +36,19 @@ METRICS = {
     "closed": ("window.head.gate_closed_rate", "门控关 %", 1, 100),
     "open": ("window.head.open_rate", "走完整头 %", 1, 100),
     "full_rows": ("window.head.full_row_rate", "实算完整头 %", 1, 100),
+    "guess_wrong": ("window.head.guess_wrong_rate", "图内猜错 %", 1, 100),
+    "rounds": ("window.head.repair_rounds_per_proposal", "每步补算轮数", 2, 1),
+    "syncs": ("window.head.syncs_per_proposal", "每步同步次数", 2, 1),
+    "repair_ms": ("window.head.repair_s_per_proposal", "每步补算 ms", 3, 1e3),
+    "stats_ms": ("window.head.stats_s_per_proposal", "每步记账 ms", 3, 1e3),
     "util": ("window.gpu.util_pct.mean", "GPU %", 0, 1), "power": ("window.gpu.power_w.mean", "功率 W", 0, 1),
     "clock": ("window.gpu.clock_mhz.mean", "频率 MHz", 0, 1), "mem": ("window.gpu.mem_peak_mib", "峰值显存 MiB", 0, 1),
     "kv": ("window.kv.max", "KV 峰值 %", 1, 100), "running": ("window.running.mean", "运行中", 1, 1),
-    "waiting": ("window.waiting.mean", "等待", 1, 1), "queue_ms": ("window.queue_ms", "平均排队 ms", 1, 1),
+    "waiting": ("window.waiting.mean", "等待", 1, 1), "queue_ms": ("window.queue.p50", "排队 P50 ms", 1, 1e3), "queue_p95": ("window.queue.p95", "排队 P95 ms", 1, 1e3),
     "preempt": ("window.preemptions", "抢占", 0, 1), "failed": ("failed", "失败", 0, 1),
     "truncated": ("truncated", "到长度上限", 0, 1), "window_s": ("window.seconds", "窗口 s", 0, 1),
 }
-HEAD = {"certified", "closed", "open", "full_rows"}
+HEAD = {m for m, spec in METRICS.items() if spec[0].startswith("window.head.")}
 LOWER_IS_BETTER = {"tpot_p95", "ttft_p95", "e2e_p95", "step_ms"}
 
 
@@ -92,7 +97,7 @@ def setup(run):
     """What the arms of one level must share; the drafter is the only thing that may differ."""
     args = {k: v for k, v in run["engine_args"].items() if k != "speculative_config"}
     block = run["engine_args"]["speculative_config"]["num_speculative_tokens"]
-    return json.dumps([args, block, run["vllm"], run["max_tokens"], run["data"], run["requests"], run["concurrency"],
+    return json.dumps([args, block, run["weights"], run["vllm"], run["max_tokens"], run["data"], run["requests"], run["concurrency"],
                        (run["window"] or {}).get("arrival_rate"), run["seed"]], sort_keys=True)
 
 
@@ -130,10 +135,9 @@ def check(runs, arms, levels, reps, stage):
                 out += [f"{stage} {level} {rep} {a}：配置与 stock 不同" for a, s in setups.items()
                         if s != setups["stock"]]
     for a in arms:
-        used = {json.dumps([r["draft"], r["prune"].get("gate")]) for (arm, _), v in runs.items() if arm == a
-                for r in v.values()}
+        used = {r["prune"].get("gate") for (arm, _), v in runs.items() if arm == a for r in v.values()}
         if len(used) > 1:
-            out.append(f"{stage} {a}：各轮用了不同的 draft 或门控")
+            out.append(f"{stage} {a}：各轮用了不同的门控")
     return out
 
 
@@ -161,16 +165,16 @@ def capacity(runs, arm, levels, tpot_ms=None):
         r = runs.get((arm, level))
         if not r or average(r, "tok_s") is None or any(x["failed"] for x in r.values()):
             continue
-        tpot, ttft = average(r, "tpot_p95"), average(r, "ttft_p95")
-        if tpot_ms is None or (tpot is not None and tpot <= tpot_ms and ttft is not None and ttft <= TTFT_LIMIT_MS):
+        if tpot_ms is None or all(value(x, "tpot_p95") is not None and value(x, "tpot_p95") <= tpot_ms
+                                  and value(x, "ttft_p95") <= TTFT_LIMIT_MS for x in r.values()):  # in every repetition
             ok.append((average(r, "tok_s"), level))
     return max(ok)[::-1] if ok else None
 
 
 def capacity_table(runs, arms, levels, slos):
     if not slos:  # what stock delivers at these loads, 5 % slack
-        slos = [round(1.05 * v, 1) for c in ("c8", "c16", "c32")
-                if ("stock", c) in runs and (v := average(runs["stock", c], "tpot_p95"))]
+        slos = [round(1.05 * max(v), 1) for c in ("c8", "c16", "c32")
+                if (v := [x for r in runs.get(("stock", c), {}).values() if (x := value(r, "tpot_p95"))])]
     limits, rows = [None, *slos], []
     for a in arms:
         row = [a]
@@ -231,6 +235,8 @@ def compare_outputs(rows, ref):
     return {"n": len(both), "same": sum(a["tokens"] == b["tokens"] for a, b in both),
             "first": sorted(first)[len(first) // 2] if first else None,
             "answers": len(answers), "same_answers": sum(x == y for x, y in answers),
+            "by_source": {s: mean(a["tokens"] == b["tokens"] for a, b in both if b["source"] == s)
+                          for s in sorted({b["source"] for _, b in both})},
             "length": sum(len(a["tokens"]) for a, _ in both) / sum(len(b["tokens"]) for _, b in both)}
 
 
@@ -246,12 +252,15 @@ def quality(root, arms):
             outputs[a] = {r["id"]: r for r in map(json.loads, f)}
         if runs[a]["failed"]:
             missing.append(f"quality {a}：{runs[a]['failed']} 个请求失败")
+    setups = {a: setup(r) for a, r in runs.items()}
+    missing += [f"quality {a}：配置与 stock 不同" for a, s in setups.items() if s != setups.get("stock", s)]
     rows = []
     for a in runs:
         if a != "stock" and "stock" in outputs and (c := compare_outputs(outputs[a], outputs["stock"])):
             rows.append([a, str(c["n"]), f"{c['same'] / c['n']:.1%}", fmt(c["first"], 0),
+                         "，".join(f"{s} {v:.0%}" for s, v in c["by_source"].items()),
                          f"{c['same_answers']}/{c['answers']}", f"{c['length']:.3f}", str(runs[a]["truncated"])])
-    out = table(["与 stock 比", "条数", "逐 token 相同", "首个分歧位置（中位）", "数学答案相同", "总长度比", "到长度上限"], rows)
+    out = table(["与 stock 比", "条数", "逐 token 相同", "首个分歧位置（中位）", "分来源逐 token 相同", "数学答案相同", "总长度比", "到长度上限"], rows)
     rows = []
     for a in PRUNED:
         if a in runs:
@@ -315,9 +324,9 @@ def report(root, slos=()):
         out += ["## 1. 固定并发", "", *change_tables(speed, arms, levels, "并发", changes),
                 "全部指标（各轮均值）", "", *main_table(speed, arms, levels, "并发"),
                 "各位置的接受比例 %（占全部块；所有并发与轮次平均）", "", *slot_table(speed, arms, levels),
-                *source_table(speed, arms, levels[-1]),
+                *(line for level in levels for line in source_table(speed, arms, level)),
                 "## 2. 饱和吞吐（单独一项）", "",
-                "单位 token/秒，括号内是取到该值的并发和相对 `stock` 的变化。", "", *capacity_table(speed, arms, levels, slos)]
+                "实测各并发中的最高点；延迟上限要每一轮都满足。单位 token/秒，括号内是取到该值的并发和相对 `stock` 的变化。", "", *capacity_table(speed, arms, levels, slos)]
         if svg := curves(speed, arms, levels):
             (root / "curves.svg").write_text(svg, encoding="utf-8")
             out += ["![吞吐与 TPOT P95](curves.svg)", ""]
@@ -339,11 +348,12 @@ def report(root, slos=()):
     text, lacking = quality(root, ARMS)
     missing += lacking
     out += ["## 4. 输出是否一致", "", "贪心解码理论上各方法输出相同；`stock_b` 是同一配置再跑一次，它与 `stock` 的差别就是噪声。"
-            "数据没有标准答案，数学题比的是与 `stock` 的最终答案是否一致。", "", *text]
+            "数据没有标准答案，数学题比的是与 `stock` 的最终答案是否一致；代码题没有测试用例，正确率无法评测，只看是否逐 token 相同。", "", *text]
     notes = ["稳态窗口：第 C 个请求完成 → 最后一个请求发出；token 按到达时刻计入，延迟只算窗口内发出的请求。",
              "四组都是同一 draft 的投机解码：`stock` = 正常马尔可夫头；`top8` = vLLM 自带的前 8 截断；"
              "`prune` = 只剪枝（能直接确定的位置不走头，无损）；`prune_gate` = 剪枝 + 门控。",
-             "「直接确定」= 前 8 名加偏置后的最大值大于第 9 名 + 最大偏置。「实算完整头」含猜错后重算的行。", ""]
+             "「直接确定」= 前 8 名加偏置后的最大值大于第 9 名 + 最大偏置。「实算完整头」含猜错后重算的行。",
+             "「每步补算」是图外完整头的墙钟时间；「每步记账」是评测自己的统计开销，只有剪枝组有，已算在它们的耗时里。", ""]
     head = ["# Qwen3-4B 每块 7 词：剪枝马尔可夫头评测", "",
             f"## 缺口（{len(missing)}）" if missing else "没有缺口。", "", *(f"- {m}" for m in missing), "", *notes]
     (root / "report.md").write_text("\n".join(head + out), encoding="utf-8")

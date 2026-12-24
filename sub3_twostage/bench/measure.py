@@ -15,8 +15,7 @@ PROM = re.compile(r'^([a-zA-Z_:][\w:]*)(\{.*\})?\s+([^\s]+)')
 COUNTERS = {"gen_tokens": "generation_tokens", "drafts": "spec_decode_num_drafts",
             "draft_tokens": "spec_decode_num_draft_tokens", "accepted": "spec_decode_num_accepted_tokens",
             "preemptions": "num_preemptions", "step_n": "inter_token_latency_seconds_count",
-            "step_s": "inter_token_latency_seconds_sum", "queue_n": "request_queue_time_seconds_count",
-            "queue_s": "request_queue_time_seconds_sum"}
+            "step_s": "inter_token_latency_seconds_sum"}
 GAUGES = {"running": "num_requests_running", "waiting": "num_requests_waiting", "kv": "kv_cache_usage_perc"}
 PER_POS = "spec_decode_num_accepted_tokens_per_pos"
 GPU_FIELDS = {"util_pct": "utilization.gpu", "mem_mib": "memory.used", "power_w": "power.draw", "clock_mhz": "clocks.sm"}
@@ -113,7 +112,8 @@ def poisson_arrivals(n, rate, seed):
 
 
 async def load(generate, prompts, concurrency=None, arrivals=None):
-    """Runs every prompt to its end. generate(prompt) yields (new token ids, new text, finish reason or None).
+    """Runs every prompt to its end. generate(prompt) yields (new token ids, new text, finish reason or None,
+    seconds the engine kept the request queued).
     Closed loop: `concurrency` requests in flight. Open loop: request i is due at arrivals[i] and its latency counts
     from there. A failed request is a row with "error"."""
     slots = asyncio.Semaphore(concurrency) if arrivals is None else contextlib.nullcontext()
@@ -126,12 +126,12 @@ async def load(generate, prompts, concurrency=None, arrivals=None):
             start = time.perf_counter() if arrivals is None else t0 + arrivals[i]
             row = {"id": prompt["id"], "source": prompt["source"], "start": start, "events": [], "tokens": [], "text": ""}
             try:
-                async for tokens, text, finish in generate(prompt):
+                async for tokens, text, finish, queue in generate(prompt):
                     if tokens:
                         row["events"].append((time.perf_counter(), len(tokens)))
                     row["tokens"] += tokens
                     row["text"] += text
-                    row["finish"] = finish
+                    row["finish"], row["queue"] = finish, queue
                 if not row["events"] or not row["finish"]:
                     raise RuntimeError("the stream ended without a finished output")
             except Exception as error:
@@ -144,7 +144,7 @@ async def load(generate, prompts, concurrency=None, arrivals=None):
 def latency(row):
     (first, head), last, n = row["events"][0], row["events"][-1][0], len(row["tokens"])
     return {"ttft": first - row["start"], "e2e": row["end"] - row["start"],
-            "tpot": (last - first) / (n - head) if n > head else None}
+            "queue": row["queue"], "tpot": (last - first) / (n - head) if n > head else None}
 
 
 def counters_between(samples, t_a, t_b):
@@ -154,8 +154,7 @@ def counters_between(samples, t_a, t_b):
     a, b = win[0], win[-1]
     d = {k: b[k] - (a[k] or 0) if b[k] is not None else None for k in COUNTERS}
     out = {"preemptions": d["preemptions"], "engine_tokens_per_s": (d["gen_tokens"] or 0) / (b["t"] - a["t"]),
-           "step_ms": 1000 * d["step_s"] / d["step_n"] if d["step_n"] else None,
-           "queue_ms": 1000 * d["queue_s"] / d["queue_n"] if d["queue_n"] else None}
+           "step_ms": 1000 * d["step_s"] / d["step_n"] if d["step_n"] else None}
     for k in GAUGES:
         values = [s[k] for s in win if s[k] is not None]
         out[k] = {"mean": sum(values) / len(values), "max": max(values)} if values else None
@@ -178,7 +177,9 @@ def head_between(path, t_a, t_b):
         return None
     return {**d, "certified_rate": d["certified"] / d["slots"], "gate_closed_rate": d["closed"] / d["slots"],
             "open_rate": d["open"] / d["slots"],  # slots the method sends to the full head
-            "full_row_rate": d["full_rows"] / d["slots"]}  # rows computed, those redone after a wrong guess included
+            "full_row_rate": d["full_rows"] / d["slots"],  # rows computed, those redone after a wrong guess included
+            "guess_wrong_rate": d["guess_wrong"] / d["slots"],
+            **{f"{k}_per_proposal": d[k] / d["proposals"] for k in ("repair_rounds", "syncs", "repair_s", "stats_s")}}
 
 
 def summarize(rows, samples, gpu_rows, ramp, stats_path=None, arrival_rate=None):
@@ -202,7 +203,7 @@ def summarize(rows, samples, gpu_rows, ramp, stats_path=None, arrival_rate=None)
     out["window"] = {
         "seconds": span, "requests": len(inside), "requests_per_s": done / span,
         "tokens_per_s": sum(n for r in good for t, n in r["events"] if t_a < t <= t_b) / span,
-        **{k: spread([x[k] for x in lat]) for k in ("ttft", "tpot", "e2e")},
+        **{k: spread([x[k] for x in lat]) for k in ("ttft", "tpot", "e2e", "queue")},
         "tpot_by_source": {s: spread(v) for s, v in sorted(by_source.items())},
         **counters_between(samples, t_a, t_b),
         "gpu": {**{k: spread([g[k] for g in gpu]) for k in GPU_FIELDS},

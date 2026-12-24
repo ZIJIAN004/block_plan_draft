@@ -2,7 +2,7 @@
 
 MARKOV_GATE_MODE   prune       the lossless top-8 certificate, full head on the other slots
                    prune_gate  prune + MicroGate; needs MARKOV_GATE_CKPT, a gate trained for this very draft
-MARKOV_GATE_STATS  JSON-lines file: a header naming the active mode, then cumulative counters at most every 0.2 s
+MARKOV_GATE_STATS  JSON-lines file: a header naming the active mode, then cumulative counters at most every 0.5 s
 MARKOV_GATE_AUDIT  1: also run the full head on every slot and count disagreements. Quality runs only: it costs time.
 Without MARKOV_GATE_MODE nothing is patched and vLLM runs its own loop.
 """
@@ -18,7 +18,7 @@ import time
 
 TARGET = "vllm.v1.worker.gpu.spec_decode.dspark.speculator"
 VLLM_VERSION = "0.34.0"
-FLUSH_S = 0.2
+FLUSH_S = 0.5
 _TAG = "[markov_gate]"
 
 
@@ -59,9 +59,10 @@ def install():
 class Counters:
     def __init__(self, path):
         self.path, self.total, self.host, self.flushed = path, None, dict.fromkeys(
-            ("drafts", "full_rows", "repair_rounds", "syncs"), 0), 0.0
+            ("proposals", "drafts", "full_rows", "repair_rounds", "syncs", "repair_s", "stats_s"), 0), 0.0
 
-    def add(self, device_counts, **host):
+    def add(self, device_counts, started, **host):
+        """started: when the bookkeeping of this proposal began. Its cost is on the pruned arms only, so it is reported."""
         from .chain import COUNTERS
         self.total = device_counts if self.total is None else self.total + device_counts
         for name, value in host.items():
@@ -71,6 +72,7 @@ class Counters:
             self.flushed = now
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(json.dumps({"t": now, **self.host, **dict(zip(COUNTERS, self.total.tolist()))}) + "\n")
+        self.host["stats_s"] += time.perf_counter() - started
 
 
 def patch(cls, mode):
@@ -129,10 +131,11 @@ def patch(cls, mode):
         num_reqs = len(out)
         draft = self._mg_draft.rows(slice(0, num_reqs))
         guesses = draft.toks.clone()
-        rows, rounds, syncs = chain.repair(self._mg_head, draft)
+        rows, rounds, syncs, seconds = chain.repair(self._mg_head, draft)
         self.draft_tokens[:num_reqs] = self._mg_head.to_target(draft.toks)
-        self._mg_counters.add(chain.count(self._mg_head, draft, guesses, audit), drafts=num_reqs, full_rows=rows,
-                              repair_rounds=rounds, syncs=syncs)
+        started = time.perf_counter()
+        self._mg_counters.add(chain.count(self._mg_head, draft, guesses, audit), started, proposals=1, drafts=num_reqs,
+                              full_rows=rows, repair_rounds=rounds, syncs=syncs, repair_s=seconds)
         return out
 
     cls.load_model, cls._sample_sequential, cls.propose = load_model, sample_sequential, propose
