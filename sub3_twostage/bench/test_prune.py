@@ -124,6 +124,10 @@ def test_kernels_break_ties_like_argmax(top):
             at = torch.randint(base.shape[-1], (16, N, size), device="cuda")
             base.scatter_(-1, at, top)
             base.scatter_(-1, at[..., ::3], -top if top == 0 else top)
+            assert (base < 0).all() if top < 0 else True
+            if top == 0 and size > 3:  # both zeros among the maxima of every row
+                sign = torch.signbit(base)
+                assert ((base == 0) & sign).any(-1).all() and ((base == 0) & ~sign).any(-1).all()
             z, ids, _, _ = kernels.top_logits(base.flatten(0, 1), 16, False)
             ref = base.flatten(0, 1).sort(dim=-1, descending=True, stable=True)
             assert torch.equal(z, ref.values[:, :16]) and torch.equal(ids, ref.indices[:, :16])
@@ -143,6 +147,45 @@ def test_no_score_exceeds_the_bound_its_block_is_skipped_by(scale):
         most = base.unflatten(-1, (-1, kernels.BLOCK)).amax(-1)
         bound = kernels.Tables(head).bound[prev].repeat_interleave(kernels.GROUP // kernels.BLOCK, -1)
         assert (actual <= (most + bound).float()).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernels_skip_the_blocks_that_cannot_win_and_no_others():
+    from bench.prune import kernels
+    vocab, dtype = 8192, torch.bfloat16
+    w1, w2 = (torch.zeros(vocab, R, device="cuda", dtype=dtype) for _ in range(2))
+    base = torch.full((3, N, vocab), -50.0, device="cuda", dtype=dtype)
+    w1[:, 0] = 1
+    base[..., 5000:5008], base[..., 5008] = 10, 9  # the top 8 and the ninth
+    w2[7000, 0] = 5             # the largest bias, on a hopeless id: 9 + 5 > 10 opens every slot
+    base[..., 100], w2[100, 0] = 7, 3   # 10 as well, outside the top 8 and with a lower id: its block just reaches the best
+    base[..., 2050], w2[2050, 0] = 4, 1  # 5: its block cannot win
+    prev = torch.zeros(3, dtype=torch.int64, device="cuda")
+
+    def run(head, tables):
+        toks, kind = (torch.zeros(3, N, dtype=torch.int64, device="cuda") for _ in range(2))
+        kernels.walk(head, tables, base, prev, toks, kind, torch.zeros(2, dtype=torch.int64, device="cuda"))
+        assert (kind == 2).all()
+        return toks
+    head = chain.Head(w1, w2)
+    tables = kernels.Tables(head)
+    assert (run(head, tables) == 100).all() and (full_walk(head, base, prev) == 100).all()
+    w2[2050, 0] = 100  # behind the bounds' back: whoever reads this block now picks 2050
+    assert (run(head, tables) == 100).all()
+    tables.bound[:, 2050 // kernels.GROUP] = 100
+    assert (run(head, tables) == 2050).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_bounds_do_not_depend_on_tf32():
+    head, _, _ = world(0, vocab=4096, device="cuda")
+    old = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        assert torch.equal(chain.compute_mumax(head.w1, head.w2), head.mumax)
+        assert torch.backends.cuda.matmul.allow_tf32
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = old
 
 
 def test_gate_matches_micro_gate():

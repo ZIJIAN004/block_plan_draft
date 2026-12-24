@@ -12,6 +12,7 @@ This is the reference, slot by slot in plain torch. The benchmark runs kernels.p
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -35,10 +36,25 @@ class Head:
         return torch.nn.functional.linear(self.w1[prev], self.w2)
 
 
+@contextmanager
+def exact_float32():
+    """The bounds below assume true float32 products: no TF32, no autocast, whatever the engine has switched on."""
+    tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        with torch.autocast("cuda", enabled=False), torch.autocast("cpu", enabled=False):
+            yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+
+
 @torch.no_grad()
 def dot_slack(w1, w2):
     """Per previous token: how far two float32 evaluations of W1[x]·W2[v] can be apart, whatever their summation order.
-    Each is within r·2^-24·|W1[x]|·|W2[v]| of the exact value (bfloat16 products are exact in float32)."""
+    Each is within r·2^-24·|W1[x]|·|W2[v]| of the exact value (bfloat16 products are exact in float32);
+    the 0.001 covers the higher-order terms and the norms' own rounding up to the rank checked here."""
+    if w1.shape[1] > 1024:
+        raise ValueError("the rounding slack is only shown for ranks up to 1024")
     w1, w2 = w1.float(), w2.float()
     return 2.001 * w1.shape[1] * 2 ** -24 * w1.norm(dim=-1) * w2.norm(dim=-1).max()
 
@@ -48,7 +64,8 @@ def compute_mumax(w1, w2, chunk=512):
     """max_v W1[x]·W2[v] for every x, raised by more than the float32 accumulation error of the head's own matmul."""
     slack = dot_slack(w1, w2)
     w1, w2 = w1.float(), w2.float()
-    top = torch.cat([(w1[s:s + chunk] @ w2.T).max(-1).values for s in range(0, w1.shape[0], chunk)])
+    with exact_float32():
+        top = torch.cat([(w1[s:s + chunk] @ w2.T).max(-1).values for s in range(0, w1.shape[0], chunk)])
     return top + slack
 
 

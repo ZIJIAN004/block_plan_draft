@@ -13,6 +13,8 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+from . import chain
+
 BLOCK, SPAN, GROUP = 128, 4096, 1024  # ids per block maximum / per program of _blocks / per entry of Tables.bound
 
 
@@ -173,8 +175,9 @@ class Tables:
         w1, w2 = head.w1.float(), head.w2.float()
         groups = w2.split(GROUP)
         self.bound = torch.empty((len(w1), len(groups)), dtype=head.w2.dtype, device=w1.device)
-        for g, ids in enumerate(groups):
-            self.bound[:, g] = ((w1 @ ids.T).amax(-1) + head.slack).to(head.w2.dtype)
+        with chain.exact_float32():
+            for g, ids in enumerate(groups):
+                self.bound[:, g] = ((w1 @ ids.T).amax(-1) + head.slack).to(head.w2.dtype)
         self.mean, self.norm = w1 @ head.w2_mean, w1.norm(dim=-1)
         self.f = self.h = 1
         self.gate = self.mean[:1]
