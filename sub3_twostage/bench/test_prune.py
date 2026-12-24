@@ -80,9 +80,12 @@ def test_kernels_equal_the_reference(rows):
         base += 0 if seed % 2 else (base.round() - base)  # ties
         for head.gate in (None, random_gate(device="cuda")):
             toks, kind = (torch.zeros(rows, N, dtype=torch.int64, device="cuda") for _ in range(2))
-            kernels.walk(head, kernels.Tables(head), base, prev, toks, kind)
+            work = torch.zeros(2, dtype=torch.int64, device="cuda")
+            kernels.walk(head, kernels.Tables(head), base, prev, toks, kind, work)
             ref = chain.walk(head, base, prev)
             assert torch.equal(toks, ref[0]) and torch.equal(kind, ref[1])
+            opened = (kind == 2).sum().item()
+            assert work[0] >= opened and (work[1] > 0) == (opened > 0) and work[1] <= N
             seen |= {(head.gate is not None, k) for k in kind.unique().tolist()}
     assert seen >= {(False, 0), (False, 2), (True, 0), (True, 1), (True, 2)}
 
@@ -120,7 +123,7 @@ def speculator(mode, seed, monkeypatch, tmp_path):
     sp = pytest.importorskip("vllm.v1.worker.gpu.spec_decode.dspark.speculator")
     from bench.prune import hook, kernels
 
-    def walk(head, tables, base, prev, toks, kind):  # the kernels need a GPU
+    def walk(head, tables, base, prev, toks, kind, work):  # the kernels need a GPU
         for target, value in zip((toks, kind), chain.walk(head, base, prev)):
             target.copy_(value)
     monkeypatch.setattr(kernels, "walk", walk)

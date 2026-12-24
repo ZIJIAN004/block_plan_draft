@@ -61,16 +61,17 @@ class Counters:
         import torch
         self.path, self.flushed, self.proposals = path, 0.0, 0
         self.one_hot = torch.eye(len(KINDS), dtype=torch.int64, device=device)
-        self.total = torch.zeros(len(KINDS), dtype=torch.int64, device=device)
+        self.total = torch.zeros(len(KINDS) + 2, dtype=torch.int64, device=device)
 
-    def add(self, kind):
-        self.total += self.one_hot[kind.flatten()].sum(0)
+    def add(self, kind, work):
+        self.total[:-2] += self.one_hot[kind.flatten()].sum(0)
+        self.total[-2:] += work
         self.proposals += 1
         now = time.perf_counter()  # CLOCK_MONOTONIC: the same clock in the benchmark process
         if self.path and now - self.flushed >= FLUSH_S:
             self.flushed = now
             with open(self.path, "a", encoding="utf-8") as f:
-                f.write(json.dumps({"t": now, "proposals": self.proposals, **dict(zip(KINDS, self.total.tolist()))}) + "\n")
+                f.write(json.dumps({"t": now, "proposals": self.proposals, **dict(zip((*KINDS, "full_rows", "rounds"), self.total.tolist()))}) + "\n")
 
 
 def patch(cls, mode):
@@ -104,6 +105,7 @@ def patch(cls, mode):
         self._mg_head = chain.Head(w1, w2[:model.config.draft_vocab_size], gate)
         self._mg_tables = kernels.Tables(self._mg_head)
         self._mg_kind = torch.zeros(self.max_num_reqs, self.num_speculative_steps, dtype=torch.int64, device=self.device)
+        self._mg_work = torch.zeros(2, dtype=torch.int64, device=self.device)
         self._mg_counters = Counters(os.environ.get("MARKOV_GATE_STATS"), self.device)
         if path := os.environ.get("MARKOV_GATE_STATS"):  # run.py refuses to measure without this line
             with open(path, "w", encoding="utf-8") as f:
@@ -117,13 +119,13 @@ def patch(cls, mode):
         if base.dtype != self._mg_head.w2.dtype:  # a silent cast would change the argmax
             raise RuntimeError(f"{_TAG} logits are {base.dtype}, the Markov head is {self._mg_head.w2.dtype}")
         kernels.walk(self._mg_head, self._mg_tables, base, self.input_buffers.input_ids[self._anchor_idx[:num_reqs]],
-                     self.draft_tokens[:num_reqs], self._mg_kind[:num_reqs])
+                     self.draft_tokens[:num_reqs], self._mg_kind[:num_reqs], self._mg_work)
 
     @torch.inference_mode()
     def propose(self, input_batch, *args, **kwargs):
         out = stock_propose(self, input_batch, *args, **kwargs)
         if not kwargs.get("dummy_run") and kwargs.get("num_speculative_tokens") != 0:
-            self._mg_counters.add(self._mg_kind[:len(out)])  # without the graph's padding rows
+            self._mg_counters.add(self._mg_kind[:len(out)], self._mg_work)  # kinds without the graph's padding rows
         return out
 
     cls.load_model, cls._sample_sequential, cls.propose = load_model, sample_sequential, propose

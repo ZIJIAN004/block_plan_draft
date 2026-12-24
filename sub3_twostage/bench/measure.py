@@ -174,7 +174,9 @@ def head_between(path, t_a, t_b):
         return None
     d = {k: win[-1][k] - win[0][k] for k in win[0] if k != "t"}
     slots = d["certified"] + d["closed"] + d["open"]
-    return {"slots": slots, **{f"{k}_rate": d[k] / slots for k in ("certified", "closed", "open")}} if slots else None
+    return {"slots": slots, **{f"{k}_rate": d[k] / slots for k in ("certified", "closed", "open")},
+            "full_row_rate": d["full_rows"] / slots,  # computed, those redone behind a changed token included
+            "rounds_per_proposal": d["rounds"] / d["proposals"]} if slots else None
 
 
 def summarize(rows, samples, gpu_rows, ramp, stats_path=None, arrival_rate=None):

@@ -34,6 +34,8 @@ METRICS = {
     "certified": ("window.head.certified_rate", "直接确定 %", 1, 100),
     "closed": ("window.head.closed_rate", "门控关 %", 1, 100),
     "open": ("window.head.open_rate", "走完整头 %", 1, 100),
+    "full_rows": ("window.head.full_row_rate", "实算完整头 %", 1, 100),
+    "rounds": ("window.head.rounds_per_proposal", "每步完整头轮数", 2, 1),
     "util": ("window.gpu.util_pct.mean", "GPU %", 0, 1), "power": ("window.gpu.power_w.mean", "功率 W", 0, 1),
     "clock": ("window.gpu.clock_mhz.mean", "频率 MHz", 0, 1), "mem": ("window.gpu.mem_peak_mib", "峰值显存 MiB", 0, 1),
     "kv": ("window.kv.max", "KV 峰值 %", 1, 100), "running": ("window.running.mean", "运行中", 1, 1),
@@ -273,7 +275,7 @@ def report(root, slos=()):
     notes = ["稳态窗口：第 C 个请求完成 → 最后一个请求发出；token 按到达时刻计入，延迟只算窗口内发出的请求。",
              "四组都是同一 draft 的投机解码：`stock` = 正常马尔可夫头；`top8` = vLLM 自带的前 8 截断；"
              "`prune` = 只剪枝（能直接确定的位置不走头，无损）；`prune_gate` = 剪枝 + 门控。",
-             "「直接确定」= 前 8 名加偏置后的最大值大于第 9 名 + 最大偏置。剪枝两组多一笔很小的统计开销。", ""]
+             "「直接确定」= 前 8 名加偏置后的最大值大于第 9 名 + 最大偏置。「实算完整头」含改词后重算的位置；「每步完整头轮数」原版是 7（每个位置一次），剪枝后是一批请求里最多要串行几次。剪枝两组多一笔很小的统计开销。", ""]
     head = ["# Qwen3-4B 每块 7 词：剪枝马尔可夫头评测", "",
             f"## 缺口（{len(missing)}）" if missing else "没有缺口。", "", *(f"- {m}" for m in missing), "", *notes]
     (root / "report.md").write_text("\n".join(head + out), encoding="utf-8")

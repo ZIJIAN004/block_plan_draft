@@ -39,10 +39,12 @@ def test_counters_between_uses_differences():
 
 
 def test_head_between(tmp_path):
-    lines = [{"active": "prune_gate"}] + [{"t": t, "certified": 70 * t, "closed": 10 * t, "open": 20 * t} for t in range(5)]
+    lines = [{"active": "prune_gate"}] + [{"t": t, "certified": 70 * t, "closed": 10 * t, "open": 20 * t, "full_rows": 25 * t,
+                                       "rounds": 3 * t, "proposals": 2 * t} for t in range(5)]
     (tmp_path / "s").write_text("\n".join(map(json.dumps, lines)))
     h = m.head_between(tmp_path / "s", 1, 3)
-    assert h == {"slots": 200, "certified_rate": .7, "closed_rate": .1, "open_rate": .2}
+    assert h == {"slots": 200, "certified_rate": .7, "closed_rate": .1, "open_rate": .2,
+                 "full_row_rate": .25, "rounds_per_proposal": 1.5}
     assert m.head_between(tmp_path / "s", 4, 9) is None
 
 
@@ -125,7 +127,8 @@ def fake_run(arm, level, rep, factor):
         window["running"] = {"mean": 5}
     window.update(accept_len=3.7, accept_rate=.5, accepted_tokens_per_s=80, accept_by_slot=[.9, .8, .7, .6, .5, .4, .3])
     if arm in rp.PRUNED:
-        window["head"] = {"slots": 1000, "certified_rate": .7, "closed_rate": .1, "open_rate": .2}
+        window["head"] = {"slots": 1000, "certified_rate": .7, "closed_rate": .1, "open_rate": .2,
+                          "full_row_rate": .22, "rounds_per_proposal": 1.4}
     args = {"model": "m", "speculative_config": {"model": arm, "num_speculative_tokens": 7}}
     return {"arm": arm, "weights": "w", "vllm": "0.34.0", "engine_args": args, "max_tokens": 2048, "data": "d", "seed": 0,
             "prune": {"active": arm}, "level": level, "concurrency": c, "requests": 100, "failed": 0, "truncated": 1,
