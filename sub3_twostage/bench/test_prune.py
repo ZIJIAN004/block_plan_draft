@@ -112,6 +112,39 @@ def test_kernels_ignore_leftovers_of_the_last_batch(monkeypatch):
         assert torch.equal(toks, ref[0]) and torch.equal(kind, ref[1]) and (kind == 2).any()
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("top", [-3.0, 0.0, 5.0])
+def test_kernels_break_ties_like_argmax(top):
+    """More equal maxima than the top 8 holds, inside blocks and across them; all logits negative; +0.0 next to -0.0."""
+    from bench.prune import kernels
+    for seed in range(6):
+        head, base, prev = world(seed, scale=0.0 if seed % 2 else .02, rows=16, vocab=4096 * 2 + 128, device="cuda")
+        base = -base.abs().round() - 6
+        for size in (3, 40, 2000):  # equal ids: a few, across blocks, most of the vocabulary
+            at = torch.randint(base.shape[-1], (16, N, size), device="cuda")
+            base.scatter_(-1, at, top)
+            base.scatter_(-1, at[..., ::3], -top if top == 0 else top)
+            z, ids, _, _ = kernels.top_logits(base.flatten(0, 1), 16, False)
+            ref = base.flatten(0, 1).sort(dim=-1, descending=True, stable=True)
+            assert torch.equal(z, ref.values[:, :16]) and torch.equal(ids, ref.indices[:, :16])
+            toks, kind = (torch.zeros(16, N, dtype=torch.int64, device="cuda") for _ in range(2))
+            kernels.walk(head, kernels.Tables(head), base, prev, toks, kind, torch.zeros(2, dtype=torch.int64, device="cuda"))
+            assert torch.equal(toks, full_walk(head, base, prev)) and (size < 9 or (kind == 2).any())
+
+
+@pytest.mark.parametrize("scale", [0.0, .1, 1.5])
+def test_no_score_exceeds_the_bound_its_block_is_skipped_by(scale):
+    pytest.importorskip("vllm.triton_utils")
+    from bench.prune import kernels
+    for seed in range(4):
+        head, base, _ = world(seed, scale=scale, rows=20, vocab=4096)
+        prev = torch.randint(4096, (20, N))
+        actual = (base + head.bias(prev)).float().unflatten(-1, (-1, kernels.BLOCK)).amax(-1)
+        most = base.unflatten(-1, (-1, kernels.BLOCK)).amax(-1)
+        bound = kernels.Tables(head).bound[prev].repeat_interleave(kernels.GROUP // kernels.BLOCK, -1)
+        assert (actual <= (most + bound).float()).all()
+
+
 def test_gate_matches_micro_gate():
     net = torch.nn.Sequential(torch.nn.LayerNorm(11 + N), torch.nn.Linear(11 + N, 32), torch.nn.SiLU(),
                               torch.nn.Linear(32, 1))

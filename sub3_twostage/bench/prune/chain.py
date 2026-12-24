@@ -27,6 +27,7 @@ class Head:
     gate: "Gate | None" = None
 
     def __post_init__(self):
+        self.slack = dot_slack(self.w1, self.w2)
         self.mumax = compute_mumax(self.w1, self.w2)
         self.w2_mean = self.w2.float().mean(0)
 
@@ -35,11 +36,20 @@ class Head:
 
 
 @torch.no_grad()
+def dot_slack(w1, w2):
+    """Per previous token: how far two float32 evaluations of W1[x]·W2[v] can be apart, whatever their summation order.
+    Each is within r·2^-24·|W1[x]|·|W2[v]| of the exact value (bfloat16 products are exact in float32)."""
+    w1, w2 = w1.float(), w2.float()
+    return 2.001 * w1.shape[1] * 2 ** -24 * w1.norm(dim=-1) * w2.norm(dim=-1).max()
+
+
+@torch.no_grad()
 def compute_mumax(w1, w2, chunk=512):
     """max_v W1[x]·W2[v] for every x, raised by more than the float32 accumulation error of the head's own matmul."""
+    slack = dot_slack(w1, w2)
     w1, w2 = w1.float(), w2.float()
     top = torch.cat([(w1[s:s + chunk] @ w2.T).max(-1).values for s in range(0, w1.shape[0], chunk)])
-    return top + 1e-5 * w1.norm(dim=-1) * w2.norm(dim=-1).max()
+    return top + slack
 
 
 class Gate:

@@ -66,8 +66,8 @@ def top_logits(base, k, with_lse):
 
 
 @triton.jit
-def _light(W1, W2, MUMAX, MEAN, NORM, ANCHOR, Z, IDX, STATS, G, PREV, BEST, KEY, SLOTS, COUNTS, WORK, TOK, KIND, V, KT,
-           THRESHOLD, ROUND, N: tl.constexpr, GATE: tl.constexpr, R: tl.constexpr, F: tl.constexpr, H: tl.constexpr):
+def _light(W1, W2, MUMAX, SLACK, MEAN, NORM, ANCHOR, Z, IDX, STATS, G, PREV, BEST, KEY, SLOTS, COUNTS, WORK, TOK, KIND, V,
+           KT, THRESHOLD, ROUND, N: tl.constexpr, GATE: tl.constexpr, R: tl.constexpr, F: tl.constexpr, H: tl.constexpr):
     # COUNTS[r + 1]: slots that round r sends to the full head. Zero: everything is final, the later rounds do nothing.
     if tl.load(COUNTS + ROUND) > 0:
         row = tl.program_id(0)
@@ -119,7 +119,9 @@ def _light(W1, W2, MUMAX, MEAN, NORM, ANCHOR, Z, IDX, STATS, G, PREV, BEST, KEY,
             tok = tl.where(opens & known, V - 1 - (tl.load(KEY + slot) & 0xFFFFFFFF), tok)
             if opens & (known == 0):
                 tl.store(PREV + slot, prev)
-                tl.store(BEST + slot, best)
+                # what _scan's own dot product gives at least: it may round differently
+                low = (delta - tl.load(SLACK + prev)).to(z.dtype).to(tl.float32)
+                tl.store(BEST + slot, tl.max((z.to(tl.float32) + low).to(z.dtype).to(tl.float32), axis=0))
                 tl.store(KEY + slot, -(1 << 63))
                 at = tl.atomic_add(COUNTS + ROUND + 1, 1)
                 tl.store(SLOTS + at, slot)
@@ -169,11 +171,10 @@ class Tables:
 
     def __init__(self, head):
         w1, w2 = head.w1.float(), head.w2.float()
-        slack = 1e-5 * w1.norm(dim=-1, keepdim=True) * w2.norm(dim=-1).max()  # as in chain.compute_mumax
         groups = w2.split(GROUP)
         self.bound = torch.empty((len(w1), len(groups)), dtype=head.w2.dtype, device=w1.device)
         for g, ids in enumerate(groups):
-            self.bound[:, g] = ((w1 @ ids.T).amax(-1) + slack[:, 0]).to(head.w2.dtype)
+            self.bound[:, g] = ((w1 @ ids.T).amax(-1) + head.slack).to(head.w2.dtype)
         self.mean, self.norm = w1 @ head.w2_mean, w1.norm(dim=-1)
         self.f = self.h = 1
         self.gate = self.mean[:1]
@@ -216,8 +217,8 @@ def walk(head, tables, base, prev, toks, kind, work):
     kept = torch.empty((parts, total), dtype=torch.int64, device=device)
 
     def light(i):
-        _light[(b,)](head.w1, head.w2, head.mumax, tables.mean, tables.norm, anchor, z, idx, stats, tables.gate, want, best,
-                     key, slots, counts, work, tok, kinds, vocab, kt, head.gate.threshold if gated else 0.0, i, n, gated,
+        _light[(b,)](head.w1, head.w2, head.mumax, head.slack, tables.mean, tables.norm, anchor, z, idx, stats, tables.gate,
+                     want, best, key, slots, counts, work, tok, kinds, vocab, kt, head.gate.threshold if gated else 0.0, i, n, gated,
                      rank, tables.f, tables.h, num_warps=4)
     for i in range(n):  # each round settles at least one more slot of every unfinished block
         light(i)
