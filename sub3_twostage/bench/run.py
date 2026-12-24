@@ -50,7 +50,8 @@ async def main(args):
 
     tokenizer = AutoTokenizer.from_pretrained(args.target)
     prompts = []
-    for line in Path(args.data).read_text(encoding="utf-8").splitlines():
+    # not splitlines(): it also cuts at U+2028 inside a text
+    for line in open(args.data, encoding="utf-8"):
         r = json.loads(line)
         prompts.append({"id": r["id"], "source": r["source"],
                         "ids": tokenizer(r["prompt_text"], add_special_tokens=False).input_ids})
