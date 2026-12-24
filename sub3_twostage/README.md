@@ -35,3 +35,14 @@ Fit white-box MicroGates (`scripts/em_estep.py`) and run per-dataset evaluation 
 PYTHONPATH=. python scripts/em_estep.py --draft runs/mathcode/stagefix_gate_keep0/best --out-dir runs/mathcode/analysis/em_r1
 PYTHONPATH=. python scripts/eval_by_dataset.py --draft runs/mathcode/stagefix_gate_keep0/best --gate lam0.2=runs/mathcode/analysis/em_r1/gate_prevtf_lam0.2.pt --out runs/mathcode/analysis/by_dataset.json
 ```
+
+## Speed in vLLM
+
+`bench/` compares the pruned Markov head (`bench/prune`, patched into vLLM 0.34's DSpark) with stock vLLM on Qwen3-4B:
+fixed concurrency, saturation, equal arrival rates and output equality. Arms and options are in `bench/compare.sh`.
+
+```bash
+python -m pytest bench -q                                       # CPU tests
+GPU=1 bash bench/compare.sh                                     # everything, resumable -> runs/bench/r256/report.md
+GPU=1 OUT=runs/bench/smoke REPS=1 LEVELS="8" STAGES=speed bash bench/compare.sh
+```
