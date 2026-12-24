@@ -90,6 +90,28 @@ def test_kernels_equal_the_reference(rows):
     assert seen >= {(False, 0), (False, 2), (True, 0), (True, 1), (True, 2)}
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernels_ignore_leftovers_of_the_last_batch(monkeypatch):
+    """torch.empty hands out used memory: no token, id or score found there may count as a result."""
+    from bench.prune import kernels
+    empty = torch.empty
+
+    def used(*shape, **kw):
+        x = empty(*shape, **kw)
+        return x.random_(0, 64) if kw.get("dtype") in (torch.int64, torch.int32) else x.fill_(1e6)
+    for seed in range(8):
+        torch.manual_seed(seed)
+        head, base, prev = world(seed, scale=.4, rows=16, vocab=4096, device="cuda")
+        prev %= 64
+        base[..., :64] += 6  # previous tokens among the leftover ids
+        tables, ref = kernels.Tables(head), chain.walk(head, base, prev)
+        toks, kind = (torch.zeros(16, N, dtype=torch.int64, device="cuda") for _ in range(2))
+        with monkeypatch.context() as m:
+            m.setattr(torch, "empty", used)
+            kernels.walk(head, tables, base, prev, toks, kind, torch.zeros(2, dtype=torch.int64, device="cuda"))
+        assert torch.equal(toks, ref[0]) and torch.equal(kind, ref[1]) and (kind == 2).any()
+
+
 def test_gate_matches_micro_gate():
     net = torch.nn.Sequential(torch.nn.LayerNorm(11 + N), torch.nn.Linear(11 + N, 32), torch.nn.SiLU(),
                               torch.nn.Linear(32, 1))

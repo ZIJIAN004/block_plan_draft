@@ -94,7 +94,7 @@ def _slot(head, k, base, z, idx, stats, prev, surv):
 
 def walk(head, base, prev):
     """(tokens, kind) of a batch of blocks, both [B, N]; kind indexes KINDS. base [B, N, V] in the head's dtype."""
-    z, idx = base.topk(16, -1)
+    z, idx = (x[..., :16] for x in base.sort(dim=-1, descending=True, stable=True))  # the lowest id first among equals
     zf, lse = z.float(), base.float().logsumexp(-1)
     q = zf.softmax(-1)
     stats = torch.stack([zf[..., 0] - zf[..., 1], zf[..., 0] - zf[..., 4], (zf[..., 0] - lse).exp(),
