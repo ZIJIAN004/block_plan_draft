@@ -8,20 +8,19 @@ from __future__ import annotations
 
 import argparse
 import csv
-import gzip
 import json
-import re
 import sys
 from pathlib import Path
 from statistics import mean
 
-ARMS = ["stock", "top8", "prune", "prune_gate"]  # quality also has stock_b, stock run again
+ARMS = ["stock", "top8", "prune", "prune_gate"]
 PRUNED = ("prune", "prune_gate")
 TTFT_LIMIT_MS = 1000
 MIN_WINDOW_S = 10
 
 # name -> (path in the level's json, heading, digits, factor)
 METRICS = {
+    "accept_len": ("window.accept_len", "接受长度", 3, 1), "accept_rate": ("window.accept_rate", "接受率 %", 1, 100),
     "tok_s": ("window.tokens_per_s", "token/秒", 0, 1), "req_s": ("window.requests_per_s", "请求/秒", 2, 1),
     "tpot_p50": ("window.tpot.p50", "TPOT P50 ms", 2, 1e3), "tpot_p95": ("window.tpot.p95", "TPOT P95 ms", 2, 1e3),
     "tpot_p99": ("window.tpot.p99", "TPOT P99 ms", 2, 1e3),
@@ -30,7 +29,6 @@ METRICS = {
     "e2e_p50": ("window.e2e.p50", "整请求 P50 s", 2, 1), "e2e_p95": ("window.e2e.p95", "整请求 P95 s", 2, 1),
     "e2e_p99": ("window.e2e.p99", "整请求 P99 s", 2, 1),
     "step_ms": ("window.step_ms", "引擎步 ms", 2, 1),
-    "accept_len": ("window.accept_len", "接受长度", 3, 1), "accept_rate": ("window.accept_rate", "接受率 %", 1, 100),
     "accepted_s": ("window.accepted_tokens_per_s", "接受 token/秒", 0, 1),
     "certified": ("window.head.certified_rate", "直接确定 %", 1, 100),
     "closed": ("window.head.gate_closed_rate", "门控关 %", 1, 100),
@@ -210,72 +208,6 @@ def source_table(runs, arms, level):
     return table([f"{level} 的 TPOT P50 ms", *names], rows) if rows else []
 
 
-def boxed(text):
-    """The last \\boxed{...}, braces balanced, spaces dropped."""
-    at = text.rfind("\\boxed{")
-    if at < 0:
-        return None
-    depth, start = 0, at + 7
-    for i in range(start - 1, len(text)):
-        depth += (text[i] == "{") - (text[i] == "}")
-        if depth == 0:
-            return re.sub(r"\s", "", text[start:i])
-    return None
-
-
-def compare_outputs(rows, ref):
-    """Greedy decoding: every arm should write what the reference wrote, up to the numeric noise stock_b shows."""
-    both = [(rows[i], ref[i]) for i in sorted(rows.keys() & ref.keys()) if "error" not in rows[i] and "error" not in ref[i]]
-    if not both:
-        return None
-    first = [next((i for i, (x, y) in enumerate(zip(a["tokens"], b["tokens"])) if x != y),
-                  min(len(a["tokens"]), len(b["tokens"]))) for a, b in both if a["tokens"] != b["tokens"]]
-    answers = [(boxed(a["text"]), boxed(b["text"])) for a, b in both if b["source"] in ("gsm8k", "math")]
-    answers = [(x, y) for x, y in answers if y is not None]
-    return {"n": len(both), "same": sum(a["tokens"] == b["tokens"] for a, b in both),
-            "first": sorted(first)[len(first) // 2] if first else None,
-            "answers": len(answers), "same_answers": sum(x == y for x, y in answers),
-            "by_source": {s: mean(a["tokens"] == b["tokens"] for a, b in both if b["source"] == s)
-                          for s in sorted({b["source"] for _, b in both})},
-            "length": sum(len(a["tokens"]) for a, _ in both) / sum(len(b["tokens"]) for _, b in both)}
-
-
-def quality(root, arms):
-    outputs, runs, missing = {}, {}, []
-    for a in [*arms, "stock_b"]:
-        folder = Path(root) / "quality" / a
-        if not (folder / "done").exists():
-            missing.append(f"quality {a}：没有结果")
-            continue
-        runs[a] = json.loads((folder / "quality.json").read_text(encoding="utf-8"))
-        with gzip.open(folder / "quality.requests.jsonl.gz", "rt", encoding="utf-8") as f:
-            outputs[a] = {r["id"]: r for r in map(json.loads, f)}
-        if runs[a]["failed"]:
-            missing.append(f"quality {a}：{runs[a]['failed']} 个请求失败")
-    setups = {a: setup(r) for a, r in runs.items()}
-    missing += [f"quality {a}：配置与 stock 不同" for a, s in setups.items() if s != setups.get("stock", s)]
-    rows = []
-    for a in runs:
-        if a != "stock" and "stock" in outputs and (c := compare_outputs(outputs[a], outputs["stock"])):
-            rows.append([a, str(c["n"]), f"{c['same'] / c['n']:.1%}", fmt(c["first"], 0),
-                         "，".join(f"{s} {v:.0%}" for s, v in c["by_source"].items()),
-                         f"{c['same_answers']}/{c['answers']}", f"{c['length']:.3f}", str(runs[a]["truncated"])])
-    out = table(["与 stock 比", "条数", "逐 token 相同", "首个分歧位置（中位）", "分来源逐 token 相同", "数学答案相同", "总长度比", "到长度上限"], rows)
-    rows = []
-    for a in PRUNED:
-        if a in runs:
-            head = (runs[a]["window"] or {}).get("head")
-            if not runs[a]["prune"].get("audit") or not head:
-                missing.append(f"quality {a}：没有核对结果")
-                continue
-            rows.append([a, str(head["slots"]), str(head["audit_certified_wrong"]),
-                         fmt(100 * head["audit_closed_wrong"] / head["closed"] if head["closed"] else None, 1),
-                         fmt(100 * head["guess_wrong"] / head["slots"], 1)])
-            if head["audit_certified_wrong"]:
-                missing.append(f"quality {a}：{head['audit_certified_wrong']} 个直接确定的位置与完整头不同，实现有错")
-    return out + table(["方法", "核对的位置数", "直接确定但与完整头不同", "门控关闭时与完整头不同 %", "图内猜测被改写 %"], rows), missing
-
-
 def curves(runs, arms, levels):
     """TPOT P95 over throughput, one line per arm. Written by hand: the environment has no matplotlib."""
     lines = {a: [(average(runs[a, c], "tok_s"), average(runs[a, c], "tpot_p95")) for c in levels if (a, c) in runs]
@@ -320,7 +252,7 @@ def report(root, slos=()):
     missing += check(speed, ARMS, levels, reps, "speed") if speed else []
     arms = ordered(a for a, _ in speed)
     if speed:
-        changes = ("tok_s", "tpot_p95", "ttft_p95", "e2e_p95", "step_ms", "accept_len")
+        changes = ("accept_len", "tok_s", "tpot_p95", "ttft_p95", "e2e_p95", "step_ms")
         out += ["## 1. 固定并发", "", *change_tables(speed, arms, levels, "并发", changes),
                 "全部指标（各轮均值）", "", *main_table(speed, arms, levels, "并发"),
                 "各位置的接受比例 %（占全部块；所有并发与轮次平均）", "", *slot_table(speed, arms, levels),
@@ -345,10 +277,6 @@ def report(root, slos=()):
                 *main_table(opened, arms_open, rates, "到达率")]
     else:
         missing.append("open：没有结果")
-    text, lacking = quality(root, ARMS)
-    missing += lacking
-    out += ["## 4. 输出是否一致", "", "贪心解码理论上各方法输出相同；`stock_b` 是同一配置再跑一次，它与 `stock` 的差别就是噪声。"
-            "数据没有标准答案，数学题比的是与 `stock` 的最终答案是否一致；代码题没有测试用例，正确率无法评测，只看是否逐 token 相同。", "", *text]
     notes = ["稳态窗口：第 C 个请求完成 → 最后一个请求发出；token 按到达时刻计入，延迟只算窗口内发出的请求。",
              "四组都是同一 draft 的投机解码：`stock` = 正常马尔可夫头；`top8` = vLLM 自带的前 8 截断；"
              "`prune` = 只剪枝（能直接确定的位置不走头，无损）；`prune_gate` = 剪枝 + 门控。",

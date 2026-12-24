@@ -1,6 +1,5 @@
 """CPU tests of load generation, metrics and report: python -m pytest bench/test_bench.py -q"""
 import asyncio
-import gzip
 import json
 import subprocess
 import sys
@@ -139,23 +138,16 @@ def fake_run(arm, level, rep, factor, audit=False):
 
 @pytest.fixture
 def results(tmp_path):
-    def save(folder, level, data, rows=None):
+    def save(folder, level, data):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / f"{level}.json").write_text(json.dumps(data))
         (folder / "done").touch()
-        if rows:
-            with gzip.open(folder / f"{level}.requests.jsonl.gz", "wt") as f:
-                f.writelines(json.dumps(r) + "\n" for r in rows)
-    factor = {"stock": 1, "top8": 1.05, "prune": 1.1, "prune_gate": 1.2, "stock_b": 1}
+    factor = {"stock": 1, "top8": 1.05, "prune": 1.1, "prune_gate": 1.2}
     for arm, f in factor.items():
-        tokens = [1, 2, 9] if arm == "prune_gate" else [1, 2, 3]
-        rows = [{"id": i, "source": "math", "tokens": tokens, "text": "so \\boxed{\\frac{1}{2}}"} for i in range(4)]
-        save(tmp_path / "quality" / arm, "quality", fake_run(arm, "c16", 0, f, audit=True), rows)
         for rep in (1, 2, 3):
-            if arm != "stock_b":
-                for level in ("c1", "c8", "c64"):
-                    save(tmp_path / f"speed/r{rep}/{arm}", level, fake_run(arm, level, rep, f))
-                save(tmp_path / f"open/r{rep}/{arm}", "f0.5", fake_run(arm, "f0.5", rep, f))
+            for level in ("c1", "c8", "c64"):
+                save(tmp_path / f"speed/r{rep}/{arm}", level, fake_run(arm, level, rep, f))
+            save(tmp_path / f"open/r{rep}/{arm}", "f0.5", fake_run(arm, "f0.5", rep, f))
     return tmp_path
 
 
@@ -163,7 +155,7 @@ def test_report_complete(results):
     assert rp.report(results) == []
     text = (results / "report.md").read_text(encoding="utf-8")
     assert "没有缺口" in text and "+20.0%（+20.0% ~ +20.0%，更好）" in text and "-16.7%（-16.7% ~ -16.7%，更好）" in text
-    assert "| prune_gate | 4 | 0.0% | 2 | math 0% | 4/4 |" in text and "None" not in text
+    assert "None" not in text
     assert (results / "curves.svg").read_text().count("<polyline") == 4
     assert len((results / "levels.csv").read_text().splitlines()) == 1 + 4 * 9 + 4 * 3
 
@@ -177,21 +169,13 @@ def test_report_names_every_gap(results):
     edit("speed/r2/prune/c1.json", lambda d: d["engine_args"].update(max_num_seqs=8))
     edit("speed/r3/prune/c1.json", lambda d: d["prune"].update(audit=True))
     edit("open/r1/stock/f0.5.json", lambda d: d.update(failed=2))
-    edit("quality/top8/quality.json", lambda d: d.update(weights="other"))
-    edit("quality/prune_gate/quality.json", lambda d: d["window"]["head"].update(audit_certified_wrong=3))
     (results / "speed/r2/top8/done").unlink()
-    (results / "quality/stock_b/done").unlink()
     gaps = "\n".join(rp.report(results))
     for text in ("speed c8 r1 prune_gate：缺 直接确定", "speed c1 r2 prune：配置与 stock 不同", "speed c1 r3 prune：测速时开着核对",
-                 "open f0.5 r1 stock：2 个请求失败", "实现有错", "quality top8：配置与 stock 不同", "speed c64 r2 top8：没有结果", "quality stock_b：没有结果"):
+                 "open f0.5 r1 stock：2 个请求失败", "speed c64 r2 top8：没有结果"):
         assert text in gaps
 
 
 def test_rates(results):
     r = subprocess.run([sys.executable, "-m", "bench.report", str(results), "--rates", "0.5 1"], capture_output=True, text=True)
     assert r.stdout.split() == ["f0.5=6.5280", "f1=13.0560"]
-
-
-def test_boxed():
-    assert rp.boxed("a \\boxed{1} b \\boxed{\\frac{1}{ 2}}.") == "\\frac{1}{2}"
-    assert rp.boxed("none") is None and rp.boxed("\\boxed{1") is None

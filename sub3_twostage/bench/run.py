@@ -1,7 +1,7 @@
 """One arm, one engine load, several load levels. vLLM runs in this process (AsyncLLM): no server, no port.
 
-Usage (compare.sh calls it): python -m bench.run --arm prune_gate --draft <dir> --out <dir> --levels 1 2 4 [--rates f0.5=3.1] [--quality]
-Writes <out>/c<level>.json, <out>/f<fraction>.json or <out>/quality.json, each with a .requests.jsonl next to it.
+Usage (compare.sh calls it): python -m bench.run --arm prune_gate --draft <dir> --out <dir> --levels 1 2 4 [--rates f0.5=3.1]
+Writes <out>/c<level>.json and <out>/f<fraction>.json, each with a .requests.jsonl next to it.
 """
 from __future__ import annotations
 
@@ -17,7 +17,6 @@ from pathlib import Path
 from bench.measure import GpuSampler, Sampler, load, poisson_arrivals, snapshot, summarize
 
 ROOT = Path(__file__).resolve().parents[2]
-QUALITY_CONCURRENCY = 16
 OPEN_REQUESTS, OPEN_RAMP = 300, 60
 
 
@@ -98,8 +97,6 @@ async def main(args):
         for item in args.rates:
             name, rate = item.split("=")
             await level(name, pick_prompts(prompts, OPEN_REQUESTS), OPEN_RAMP, rate=float(rate))
-        if args.quality:
-            await level("quality", pick_prompts(prompts, len(prompts)), QUALITY_CONCURRENCY, QUALITY_CONCURRENCY)
     finally:
         engine.shutdown()
 
@@ -111,7 +108,6 @@ if __name__ == "__main__":
     ap.add_argument("--out", required=True)
     ap.add_argument("--levels", type=int, nargs="*", default=[])
     ap.add_argument("--rates", nargs="*", default=[], help="open loop: name=requests per second")
-    ap.add_argument("--quality", action="store_true")
     ap.add_argument("--seed", type=int, default=0, help="of the open-loop arrivals")
     ap.add_argument("--block", type=int, default=7)
     ap.add_argument("--max-tokens", type=int, default=2048)

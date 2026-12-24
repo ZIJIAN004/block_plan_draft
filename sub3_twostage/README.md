@@ -39,7 +39,7 @@ PYTHONPATH=. python scripts/eval_by_dataset.py --draft runs/mathcode/stagefix_ga
 ## Speed in vLLM
 
 `bench/` compares the pruned Markov head (`bench/prune`, patched into vLLM 0.34's DSpark) with stock vLLM on Qwen3-4B:
-fixed concurrency, saturation, equal arrival rates and output equality. Arms and options are in `bench/compare.sh`.
+acceptance length and speed at fixed concurrency, saturation and equal arrival rates. Arms and options are in `bench/compare.sh`.
 
 ```bash
 python -m pytest bench -q                                       # CPU tests

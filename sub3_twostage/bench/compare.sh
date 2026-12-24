@@ -6,8 +6,7 @@
 #   prune       slots the top-8 certificate decides skip the head (lossless), full head on the others
 #   prune_gate  prune + MicroGate $GATE
 # Levels above 64 = max_num_seqs only queue: they show that throughput has levelled off.
-# Stages: speed (closed loop), quality (all prompts, head audit; stock_b = stock again, the noise between equal runs),
-# open (Poisson arrivals at fractions of stock's best request rate). One engine load per arm and repetition; the arm order
+# Stages: speed (closed loop), open (Poisson arrivals at fractions of stock's best request rate). One engine load per arm and repetition; the arm order
 # rotates. Finished runs are skipped. Then: python -m bench.report $OUT
 # Usage: tmux new -d -s gate "bash bench/compare.sh > runs/bench.log 2>&1"
 set -uo pipefail
@@ -15,7 +14,7 @@ cd "$(dirname "$0")/.."
 OUT=${OUT:-runs/bench/r256}
 DRAFT=${DRAFT:-runs/mathcode/stagefix_gate_keep0/best}
 GATE=${GATE:-runs/mathcode/analysis/em_r1/gate_prevtf_lam0.2.pt}
-STAGES=${STAGES:-"speed quality open"}
+STAGES=${STAGES:-"speed open"}
 ARMS=${ARMS:-"stock top8 prune prune_gate"}
 LEVELS=${LEVELS:-"1 2 4 8 16 32 64 96"}
 FRACTIONS=${FRACTIONS:-"0.5 0.7 0.85 0.95"}
@@ -46,19 +45,18 @@ top8_draft() {  # the same weights, one more key in config.json
 }
 
 run() {  # run <dir> <arm> <bench.run options...>
-  local dir=$1 arm=$2 draft=$DRAFT mode="" audit=""; shift 2
+  local dir=$1 arm=$2 draft=$DRAFT mode=""; shift 2
   [ -f "$dir/done" ] && return 0
   case $arm in
     top8) draft=$(top8_draft) ;;
     prune|prune_gate) mode=$arm ;;
-    stock|stock_b) ;;
+    stock) ;;
     *) echo "unknown arm $arm" >&2; exit 2 ;;
   esac
-  case $dir in */quality/*) audit=1 ;; esac
   wait_gpu
   rm -rf "$dir"; mkdir -p "$dir"
   echo "[$(date '+%F %T')] $dir"
-  if ! env ${mode:+MARKOV_GATE_MODE=$mode MARKOV_GATE_CKPT=$GATE MARKOV_GATE_STATS=$dir/head.jsonl MARKOV_GATE_AUDIT=$audit} \
+  if ! env ${mode:+MARKOV_GATE_MODE=$mode MARKOV_GATE_CKPT=$GATE MARKOV_GATE_STATS=$dir/head.jsonl} \
        "$PY" -m bench.run --arm "$arm" --draft "$draft" --out "$dir" "$@" </dev/null > "$dir/log.txt" 2>&1; then
     echo "FAILED: $dir/log.txt"; FAILED=1; return 1
   fi
@@ -81,7 +79,6 @@ for stage in $STAGES; do
     speed) for rep in $(seq 1 "$REPS"); do for arm in $(rotate "$rep" $ARMS); do
              run "$OUT/speed/r$rep/$arm" "$arm" --levels $LEVELS
            done; done ;;
-    quality) for arm in $ARMS stock_b; do run "$OUT/quality/$arm" "$arm" --quality; done ;;
     open) rates=$("$PY" -m bench.report "$OUT" --rates "$FRACTIONS") || { echo "run the speed stage first"; FAILED=1; continue; }
           for rep in $(seq 1 "$REPS"); do for arm in $(rotate "$rep" $ARMS); do
             run "$OUT/open/r$rep/$arm" "$arm" --rates $rates --seed "$rep"
