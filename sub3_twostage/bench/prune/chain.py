@@ -132,3 +132,65 @@ def walk(head, base, prev):
         toks.append(prev)
         kinds.append(closed + 2 * opens)
     return torch.stack(toks, 1), torch.stack(kinds, 1)
+
+
+# What the pruned walk knows about each slot, as input for the verification-length heads (tsd/conf_sched.py).
+PRUNE_FEATS = ("m12", "m15", "m19", "p1", "p_top8", "H16", "d1", "gap8", "gap8_pos", "slack8", "slack", "w1_norm", "mumax",
+               "is_certified", "flipped", "outside_top8", "win_gain_bb1", "win_margin_top8", "phat", "shat")
+
+
+@torch.no_grad()
+def features_from_walk(head, base, anchor_tok, toks, kind, *, top16=None):
+    """PRUNE_FEATS of every slot, float32 [B, N, 20], from the finished walk (this module's or kernels.walk's).
+    All slots at once: the previous tokens are known by now, and of the full head only the chosen token's score is used.
+    Pass ``top16=(z, idx, lse)`` to reuse an already-computed top-16 and logsumexp without re-sorting the vocabulary."""
+    prev = torch.cat([anchor_tok[:, None], toks[:, :-1]], dim=1)
+    if top16 is None:
+        z, idx = (x[..., :16] for x in base.sort(dim=-1, descending=True, stable=True))
+        lse = base.float().logsumexp(-1)
+    else:
+        z, idx, lse = top16
+    zf, ids = z.float(), idx[..., :K]
+    q16 = zf.softmax(-1)
+    uf, mu = head.w1[prev].float(), head.mumax[prev].float()
+    delta = (head.w2[ids].float() * uf.unsqueeze(-2)).sum(-1)
+    s8 = zf[..., :K] + delta
+    gap8 = s8[..., 1:].max(-1).values - s8[..., 0]
+
+    # scores rounded as in _slot, so that a winner compared with itself gives exactly 0
+    score = (z[..., :K] + delta.to(base.dtype)).float()
+    is_win = ids == toks.unsqueeze(-1)
+    inside = is_win.any(-1)
+    own = base.gather(-1, toks.unsqueeze(-1)).squeeze(-1) + (uf * head.w2[toks].float()).sum(-1).to(base.dtype)
+    win = torch.where(inside, score.gather(-1, is_win.long().argmax(-1, keepdim=True)).squeeze(-1), own.float())
+    rival = score.masked_fill(is_win, float("-inf")).max(-1).values
+
+    # the peak probability after the bias, as in _slot
+    p1, p8 = (zf[..., 0] - lse).exp(), (zf[..., :K] - lse.unsqueeze(-1)).exp()
+    w = p8 * (delta - (uf * head.w2_mean).sum(-1, keepdim=True)).clamp(max=60.0).exp()
+    phat = torch.maximum(p1, w.max(-1).values / ((1.0 - p8.sum(-1)).clamp_min(0.0) + w.sum(-1)).clamp_min(1e-12))
+    shat = torch.cat([torch.ones_like(phat[..., :1]), phat[..., :-1].cumprod(-1)], dim=-1)
+
+    return torch.stack([
+        zf[..., 0] - zf[..., 1], zf[..., 0] - zf[..., 4], zf[..., 0] - zf[..., K], p1, p8.sum(-1).clamp(0.0, 1.0),
+        -(q16 * q16.clamp_min(1e-12).log()).sum(-1), delta[..., 0], gap8, (gap8 > 0).float(),
+        zf[..., K] + mu - s8[..., 0], zf[..., 1] + mu - s8[..., 0], uf.norm(dim=-1), mu,
+        (kind == 0).float(), (toks != idx[..., 0]).float(), (~inside).float(),
+        (win - score[..., 0]).clamp_min(0.0), (win - rival).clamp_min(0.0), phat, shat], dim=-1)
+
+
+@torch.no_grad()
+def walk_with_features(head, base, prev):
+    """walk() plus its features: (tokens [B, N], kind [B, N], features [B, N, 20]), sorting the vocabulary once."""
+    z, idx = (x[..., :16] for x in base.sort(dim=-1, descending=True, stable=True))
+    zf, lse = z.float(), base.float().logsumexp(-1)
+    q = zf.softmax(-1)
+    stats = torch.stack([zf[..., 0] - zf[..., 1], zf[..., 0] - zf[..., 4], (zf[..., 0] - lse).exp(),
+                         -(q * q.clamp_min(1e-12).log()).sum(-1), lse], -1)
+    anchor, cur, surv, toks, kinds = prev, prev, torch.ones(len(base), device=base.device), [], []
+    for k in range(base.shape[1]):
+        cur, _, closed, opens, surv = _slot(head, k, base[:, k], z[:, k], idx[:, k], stats[:, k], cur, surv)
+        toks.append(cur)
+        kinds.append(closed + 2 * opens)
+    toks, kind = torch.stack(toks, 1), torch.stack(kinds, 1)
+    return toks, kind, features_from_walk(head, base, anchor, toks, kind, top16=(z, idx, lse))
