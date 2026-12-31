@@ -2,6 +2,8 @@
 
     PYTHONPATH=. python scripts/train_conf_heads.py --arch dspark --train-dir D/train --val-dir D/val --out runs/conf/dspark
     PYTHONPATH=. python scripts/train_conf_heads.py --arch global --feat-mode prune_only ... --out runs/conf/prune_only
+    PYTHONPATH=. python scripts/train_conf_heads.py --arch block_mlp ... --out runs/conf/block_mlp
+    PYTHONPATH=. python scripts/train_conf_heads.py --arch prune_linear ... --out runs/conf/prune_linear
 
 The validation responses are split in two: val_select picks the epoch (lowest value of the head's own loss), val_calib fits
 the temperatures. Written to <out>: best_raw.pt, best_calibrated.pt (the same weights with the temperatures) and
@@ -18,9 +20,10 @@ from pathlib import Path
 import torch
 
 from tsd.conf_sched import (DSPARK_LABEL_MODES, FEAT_MODES, MONOTONE_MODES, DSparkConfidenceHead, GlobalSurvivalHead,
-                            compute_survival_metrics, dspark_conf_loss, fit_sts, global_survival_loss)
+                            PruneBlockMLPHead, PruneLinearHead, compute_survival_metrics, dspark_conf_loss, fit_sts,
+                            global_survival_loss)
 
-HEADS = {c.arch: c for c in (DSparkConfidenceHead, GlobalSurvivalHead)}
+HEADS = {c.arch: c for c in (DSparkConfidenceHead, GlobalSurvivalHead, PruneBlockMLPHead, PruneLinearHead)}
 
 
 def load_meta(path: str | Path) -> dict:
@@ -75,7 +78,7 @@ def load_cache(path: str | Path, need_h: bool) -> tuple[dict, dict]:
 
 
 def needs_hidden(head) -> bool:
-    return head.arch == "dspark" or head.uses_h
+    return head.uses_h
 
 
 def head_inputs(head, meta: dict, data: dict, idx, device, prev: str = "rollout") -> dict:
@@ -83,9 +86,9 @@ def head_inputs(head, meta: dict, data: dict, idx, device, prev: str = "rollout"
     x = {}
     if needs_hidden(head):
         x["h"] = data["h"][idx].to(device)
-    if head.arch == "dspark" or head.uses_w1:
+    if head.uses_w1:
         x["w1_prev"] = meta["markov_w1"][data[f"prev_{prev}"][idx].long()].to(device)
-    if head.arch == "global" and head.uses_prune:
+    if head.uses_prune:
         x["prune_feats"] = data["prune_feats"][idx].to(device)
     return x
 
@@ -176,6 +179,11 @@ def dspark_targets(data: dict, idx, label_mode: str, slot_mask: str, prev: str) 
 
 
 def build_head(args, meta: dict):
+    prune = dict(block_size=meta["block_size"], prune_dim=len(meta["prune_feats"]), feat_slice=args.feat_slice)
+    if args.arch == "prune_linear":
+        return PruneLinearHead(**prune)
+    if args.arch == "block_mlp":
+        return PruneBlockMLPHead(**prune, hidden_dim=args.mlp_hidden, n_hidden=args.mlp_layers, dropout=args.mlp_dropout)
     shape = dict(block_size=meta["block_size"], hidden_size=meta["hidden_size"], markov_rank=meta["markov_rank"])
     if args.arch == "dspark":
         return DSparkConfidenceHead(**shape, bias=args.dspark_bias)
@@ -208,9 +216,11 @@ def train(args) -> dict:
     if args.nll_weight < 0 or args.utility_weight < 0:
         raise ValueError("--nll-weight and --utility-weight must be non-negative")
     if args.arch == "dspark" and (args.nll_weight > 0 or args.utility_weight > 0):
-        raise ValueError("--nll-weight and --utility-weight apply only to --arch global")
-    if args.arch == "global" and args.monotone_mode != "pmf" and args.nll_weight > 0:
-        raise ValueError("--nll-weight needs --monotone-mode pmf")
+        raise ValueError("--nll-weight and --utility-weight do not apply to --arch dspark")
+    if args.nll_weight > 0 and not (args.arch == "global" and args.monotone_mode == "pmf"):
+        raise ValueError("--nll-weight needs --arch global --monotone-mode pmf")
+    if args.feat_slice is not None and args.arch not in ("block_mlp", "prune_linear"):
+        raise ValueError(f"--feat-slice applies only to --arch block_mlp and prune_linear, not {args.arch}")
     if (args.arch == "dspark" and args.dspark_label_mode == "greedy_01"
             and args.dspark_slot_mask == "valid" and args.dspark_prev == "tf"):
         raise ValueError("greedy_01 labels come from rollout tokens; do not pair --dspark-slot-mask valid with --dspark-prev tf")
@@ -218,8 +228,9 @@ def train(args) -> dict:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
-    need_h = args.arch == "dspark" or args.feat_mode in ("prune_h", "prune_h_w1", "h_w1_only")
     meta, val_meta = load_meta(args.train_dir), load_meta(args.val_dir)
+    head = build_head(args, meta).to(device)
+    need_h = needs_hidden(head)
     if need_h and not meta["save_hidden"]:
         raise ValueError(f"{args.train_dir} was collected without hidden states, which this head needs")
     if need_h and not val_meta["save_hidden"]:
@@ -234,10 +245,9 @@ def train(args) -> dict:
     data = None if stream_train else load_shards(args.train_dir, meta["shards"], need_h, total_blocks=meta["num_blocks"])
     val = load_shards(args.val_dir, val_meta["shards"], need_h and not stream_val, total_blocks=val_meta["num_blocks"])
 
-    head = build_head(args, meta).to(device)
     prev = args.dspark_prev if args.arch == "dspark" else "rollout"
     gamma = args.gamma if args.gamma >= 0 else (float(meta["block_size"]) if args.arch == "dspark" else 0.0)
-    if args.arch == "global" and head.uses_prune:
+    if head.uses_prune:
         if stream_train:
             mu, sd = _streaming_prune_stats(args.train_dir, meta)
         else:
@@ -348,7 +358,7 @@ def parse_args(argv=None):
     ap.add_argument("--calib-ratio", type=float, default=0.5, help="1: select and calibrate on all of --val-dir")
     ap.add_argument("--arch", choices=sorted(HEADS), required=True)
     ap.add_argument("--gamma", type=float, default=-1.0,
-                    help="slot weight exp(-i/gamma), 0 = equal weights; default: the block size for dspark, 0 for global")
+                    help="slot weight exp(-i/gamma), 0 = equal weights; default: the block size for dspark, else 0")
     ap.add_argument("--dspark-label-mode", choices=DSPARK_LABEL_MODES, default="greedy_01")
     ap.add_argument("--dspark-slot-mask", choices=("auto", "alive", "valid"), default="auto",
                     help="auto: alive for greedy_01, valid for tv_soft")
@@ -363,8 +373,13 @@ def parse_args(argv=None):
     ap.add_argument("--n-heads", type=int, default=4)
     ap.add_argument("--ffn-dim", type=int, default=128)
     ap.add_argument("--dropout", type=float, default=0.1)
-    ap.add_argument("--nll-weight", type=float, default=0.0)
-    ap.add_argument("--utility-weight", type=float, default=0.0)
+    ap.add_argument("--mlp-hidden", type=int, default=128, help="width of the hidden layers of block_mlp")
+    ap.add_argument("--mlp-layers", type=int, default=2, help="number of hidden layers of block_mlp")
+    ap.add_argument("--mlp-dropout", type=float, default=0.0)
+    ap.add_argument("--feat-slice", type=int, default=None,
+                    help="block_mlp and prune_linear: use only the first so many pruning features; 6 = the backbone's own")
+    ap.add_argument("--nll-weight", type=float, default=0.0, help="only for --arch global --monotone-mode pmf")
+    ap.add_argument("--utility-weight", type=float, default=0.0, help="not for --arch dspark")
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--batch-size", type=int, default=512)
     ap.add_argument("--lr", type=float, default=1e-3)

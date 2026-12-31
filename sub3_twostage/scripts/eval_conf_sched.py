@@ -99,8 +99,11 @@ def evaluate(eval_dir: str | Path, heads: dict[str, str | Path], concurrencies: 
     stream_eval = need_h and estimated_hidden_bytes(meta) > int(max_ram_gb * (1024 ** 3))
     data = load_shards(eval_dir, meta["shards"], need_h and not stream_eval, total_blocks=meta["num_blocks"])
     n = meta["block_size"]
+    shape = {**{k: meta[k] for k in ("block_size", "hidden_size", "markov_rank")}, "prune_dim": len(meta["prune_feats"])}
     for name, m in models.items():
-        if any(m.config[k] != meta[k] for k in ("block_size", "hidden_size", "markov_rank")):
+        # the heads on the pruning features alone have no hidden_size or markov_rank to compare
+        keys = ("block_size", "hidden_size", "markov_rank") if "hidden_size" in m.config else ("block_size", "prune_dim")
+        if any(m.config[k] != shape[k] for k in keys):
             raise ValueError(f"head {name} was trained for another draft")
 
     keep = data["valid"].all(1) if only_full_valid else torch.ones(len(data["valid"]), dtype=torch.bool)

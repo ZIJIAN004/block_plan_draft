@@ -19,8 +19,9 @@ from scripts import eval_conf_sched, train_conf_heads
 from scripts.collect_conf_data import collect_batch_record, collect_from_iter
 from tests.test_twostage import CFG, random_head
 from tsd import whitebox as wb
-from tsd.conf_sched import (FEAT_MODES, MONOTONE_MODES, SPS_PRESETS, DSparkConfidenceHead, GlobalSurvivalHead, SPSProfile,
-                            compute_auroc, compute_ece, dspark_conf_loss, export_dspark_with_confidence_head, fit_sts,
+from tsd.conf_sched import (FEAT_MODES, MONOTONE_MODES, SPS_PRESETS, DSparkConfidenceHead, GlobalSurvivalHead,
+                            PruneBlockMLPHead, PruneLinearHead, SPSProfile, compute_auroc, compute_ece,
+                            compute_survival_metrics, dspark_conf_loss, export_dspark_with_confidence_head, fit_sts,
                             global_survival_loss, oracle_schedule_prefix_lengths, schedule_prefix_lengths,
                             truncate_draft_blocks)
 from tsd.dspark import DSparkDraft
@@ -307,6 +308,121 @@ class ConfSchedTest(unittest.TestCase):
         off = dict(log_survival=q.log().masked_fill(~valid, math.nan))
         self.assertAlmostEqual(global_survival_loss(off, z, valid)[0].item(), bce.item(), places=6)
 
+    # ------------------------------------------------------------------------------------ 3b. the light heads
+
+    def test_light_heads_sizes_survival_calibration_and_roundtrip(self):
+        def params(head):
+            return sum(p.numel() for p in head.parameters() if p.requires_grad)
+        self.assertEqual(params(PruneLinearHead(7, 20)), 21)
+        self.assertEqual(params(PruneLinearHead(7, 20, feat_slice=6)), 7)
+        self.assertEqual(params(PruneBlockMLPHead(7, 20, 128, 2)), 35463)
+        self.assertEqual(params(PruneBlockMLPHead(7, feat_slice=6)), (42 + 1) * 128 + 129 * 128 + 129 * 7)
+        self.assertEqual(chain.PRUNE_FEATS[:6], ("m12", "m15", "m19", "p1", "p_top8", "H16"))   # what feat_slice 6 means
+
+        n, m = 7, 256
+        x, z, valid = blocks(m, n)
+        feats = torch.randn(m, n, 20, generator=torch.Generator().manual_seed(1)) * 3 + 5
+        feats[..., 0] = 2 * x + 5
+        mu, sd = torch.linspace(-3, 5, 20), torch.cat([torch.full((19,), 3.0), torch.zeros(1)])
+        temps = torch.tensor([0.3, 1.0, 5.0, 0.7, 2.0, 1.5, 0.9])
+        for cls, kw in ((PruneLinearHead, {}), (PruneLinearHead, dict(feat_slice=6)), (PruneBlockMLPHead, {}),
+                        (PruneBlockMLPHead, dict(hidden_dim=16, n_hidden=1, dropout=0.2, feat_slice=6))):
+            with self.subTest(arch=cls.arch, **kw):
+                torch.manual_seed(0)
+                head = cls(n, **kw).eval()
+                self.assertEqual((head.uses_h, head.uses_w1, head.uses_prune), (False, False, True))
+                self.assertEqual({k: v.shape for k, v in head.named_buffers()},
+                                 dict(prune_mu=(20,), prune_sd=(20,), temperatures=(n,)))
+                before = head.forward_step_logits(feats)
+                self.assertEqual(before["hazard_logits"].shape, (m, n))
+                self.assertIsNone(before["pmf_logits"])
+
+                # the head sees (x - mu) / sd, a constant feature being only centred
+                head.set_prune_norm(mu, sd)
+                self.assertEqual(head.prune_sd.tolist(), [3.0] * 19 + [1.0])
+                out = head.forward_step_logits(feats)
+                self.assertFalse(torch.allclose(out["hazard_logits"], before["hazard_logits"]))
+                plain = cls(n, **kw).eval()
+                plain.load_state_dict({**head.state_dict(), "prune_mu": torch.zeros(20), "prune_sd": torch.ones(20)})
+                torch.testing.assert_close(plain.forward_step_logits((feats - mu) / head.prune_sd), out)
+
+                # the temperatures divide the step logits, and only that
+                head.set_temperatures(temps)
+                hot = head.forward_step_logits(feats)
+                self.assertTrue(torch.equal(hot["hazard_logits"], out["hazard_logits"]))
+                torch.testing.assert_close(hot["survival"], torch.sigmoid(out["hazard_logits"] / temps).cumprod(-1))
+                torch.testing.assert_close(hot["survival"], hot["log_survival"].exp())
+                self.assertTrue(torch.equal(head.prefix_survival(feats), hot["survival"]))
+                for bad in (torch.ones(n - 1), torch.zeros(n), torch.full((n,), math.nan)):
+                    with self.assertRaises(ValueError):
+                        head.set_temperatures(bad)
+                for scale in (0.0, 1.0, 1e4, 1e15, -1e15):
+                    self.assertSurvival(head.prefix_survival(feats * scale))
+                    self.assertTrue((head.forward_step_logits(feats * scale)["log_survival"].diff(dim=-1) <= 0).all())
+
+                with tempfile.TemporaryDirectory() as t:
+                    torch.save(head.to_ckpt_dict(dict(epoch=3)), Path(t) / "h.pt")
+                    ckpt = torch.load(Path(t) / "h.pt", weights_only=True)
+                self.assertEqual((ckpt["arch"], ckpt["epoch"], ckpt["config"]), (cls.arch, 3, head.config))
+                back = cls.from_ckpt_dict(ckpt)
+                self.assertFalse(back.training)
+                self.assertTrue(torch.equal(back.prefix_survival(feats), hot["survival"]))
+                with self.assertRaises(ValueError):
+                    GlobalSurvivalHead.from_ckpt_dict(ckpt)
+
+                # it learns, and the STS temperatures lower its calibration error
+                head.set_temperatures(torch.ones(n))
+                head.train()
+                opt = torch.optim.Adam(head.parameters(), lr=1e-2)
+                losses = []
+                for _ in range(100):
+                    loss, _ = global_survival_loss(head.forward_step_logits(feats), z, valid, utility_weight=0.3)
+                    opt.zero_grad()
+                    loss.backward()
+                    self.assertTrue(all(torch.isfinite(p.grad).all() for p in head.parameters()))
+                    opt.step()
+                    losses.append(loss.item())
+                self.assertLess(losses[-1], 0.85 * losses[0])
+                head.eval()
+                with torch.no_grad():                               # overconfident: the last layer times 4
+                    for p in list(head.parameters())[-2:]:
+                        p.mul_(4)
+                raw = compute_survival_metrics(head.prefix_survival(feats), z, valid)["macro"]["ece"]
+                fitted, _ = fit_sts(head.forward_step_logits(feats)["hazard_logits"], z, valid)
+                head.set_temperatures(fitted)
+                self.assertLess(compute_survival_metrics(head.prefix_survival(feats), z, valid)["macro"]["ece"], raw)
+
+    def test_light_heads_visibility_slice_and_bad_arguments(self):
+        n = 7
+        feats = torch.randn(64, n, 20, generator=torch.Generator().manual_seed(2))
+        first, last, tail = feats.clone(), feats.clone(), feats.clone()
+        first[:, 0] += 1
+        last[:, -1] += 1
+        tail[..., 6:] += 100
+        for cls in (PruneLinearHead, PruneBlockMLPHead):
+            torch.manual_seed(0)
+            full, six = cls(n).eval(), cls(n, feat_slice=6).eval()
+
+            def moved(head, x):
+                return (head.forward_step_logits(x)["hazard_logits"] != head.forward_step_logits(feats)["hazard_logits"])
+            for head in (full, six):
+                if cls is PruneBlockMLPHead:                        # both ways across the whole block
+                    self.assertTrue(moved(head, last)[:, 0].float().mean() > 0.9)
+                    self.assertTrue(moved(head, first)[:, -1].float().mean() > 0.9)
+                else:                                               # only the slot itself, by one rule for all slots
+                    self.assertEqual(moved(head, last).any(0).tolist(), [False] * (n - 1) + [True])
+                    self.assertTrue(torch.equal(head.prefix_survival(last)[:, 0], head.prefix_survival(feats)[:, 0]))
+                    same = head.forward_step_logits(feats[:, :1].expand(-1, n, -1))["hazard_logits"]
+                    self.assertTrue(torch.equal(same, same[:, :1].expand(-1, n)))
+            self.assertFalse(moved(six, tail).any())
+            self.assertTrue(moved(full, tail).any())
+            for bad in (dict(feat_slice=0), dict(feat_slice=-1), dict(feat_slice=21), dict(prune_dim=0), dict(block_size=0)):
+                with self.assertRaises(ValueError, msg=str(bad)):
+                    cls(**{"block_size": n, **bad})
+        for bad in (dict(n_hidden=0), dict(hidden_dim=0), dict(dropout=-0.1), dict(dropout=1.0)):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                PruneBlockMLPHead(n, **bad)
+
     # ------------------------------------------------------------------------------------ 4. calibration, metrics
 
     def test_sts_calibration_reduces_ece_and_preserves_order(self):
@@ -566,6 +682,70 @@ class ConfSchedTest(unittest.TestCase):
                         self.assertAlmostEqual(row["verified"], row["accepted_draft"] + row["wasted"])
                     self.assertEqual((rows["fixed_full"]["speedup"], rows["fixed_0"]["verified"]), (1.0, 0.0))
                     self.assertGreater(rows["fixed_full"]["accepted_draft"], 0)
+
+    def test_light_heads_end_to_end_offline(self):
+        draft = random_head().requires_grad_(False)
+        head = chain.Head(draft.markov_head.markov_w1.weight, draft.markov_head.markov_w2.weight)
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
+            t = Path(t)
+            for name, seeds in (("train", range(24)), ("val", range(100, 112)), ("test", range(200, 212))):
+                # no hidden states anywhere: these heads must not ask for them
+                collect_from_iter((response(draft, s) for s in seeds), draft, head, t / name, shard_blocks=50,
+                                  save_hidden=False)
+            common = ["--train-dir", t / "train", "--val-dir", t / "val", "--epochs", 4, "--batch-size", 64, "--lr", 3e-3,
+                      "--device", "cpu"]
+
+            def fit(out, *args):
+                return train_conf_heads.main([str(a) for a in [*common, *args, "--out", t / out]])
+            runs = dict(mlp=["--arch", "block_mlp"], mlp6=["--arch", "block_mlp", "--feat-slice", 6],
+                        small=["--arch", "block_mlp", "--mlp-hidden", 16, "--mlp-layers", 1, "--mlp-dropout", 0.1,
+                               "--utility-weight", 0.2],
+                        linear=["--arch", "prune_linear"])
+            n = CFG["block_size"]
+            sizes = dict(mlp=(20 * n + 1) * 128 + 129 * 128 + 129 * n, mlp6=(6 * n + 1) * 128 + 129 * 128 + 129 * n,
+                         small=(20 * n + 1) * 16 + 17 * n, linear=21)
+            _, data = train_conf_heads.load_cache(t / "train", False)
+            seen = data["prune_feats"][data["valid"]].double()
+            heads = {}
+            for name, args in runs.items():
+                res = fit(name, *args)
+                self.assertEqual((res["params"], res["gamma"]), (sizes[name], 0.0))
+                self.assertLess(res["history"][-1]["train_loss"], res["history"][0]["train_loss"], name)
+                heads[name] = t / name / "best_calibrated.pt"
+                ckpt = torch.load(heads[name], weights_only=True)
+                self.assertEqual(ckpt["state"]["temperatures"].tolist(), res["temperatures"])
+                torch.testing.assert_close(ckpt["state"]["prune_mu"], seen.mean(0).float())
+            self.assertEqual(torch.load(heads["mlp6"], weights_only=True)["config"]["feat_slice"], 6)
+            for bad in (["--arch", "dspark", "--feat-slice", 6], ["--arch", "global", "--feat-slice", 6],
+                        ["--arch", "block_mlp", "--feat-slice", 21], ["--arch", "block_mlp", "--nll-weight", 0.1],
+                        ["--arch", "prune_linear", "--nll-weight", 0.1, "--monotone-mode", "pmf"]):
+                with self.assertRaisesRegex(ValueError, "feat.slice|nll-weight", msg=str(bad)):
+                    fit("bad", *bad)
+
+            profiles = {"roofline_default": SPS_PRESETS["roofline_default"]}
+            report = eval_conf_sched.evaluate(t / "test", heads, [1, 4], profiles, device="cpu")
+            self.assertEqual({k: h["arch"] for k, h in report["heads"].items()},
+                             dict(mlp="block_mlp", mlp6="block_mlp", small="block_mlp", linear="prune_linear"))
+            for by_bucket in report["results"]["roofline_default"].values():
+                rows = by_bucket["ALL"]["policies"]
+                self.assertLessEqual(set(heads), set(rows))
+                for row in rows.values():
+                    self.assertLessEqual(row["tokens_per_ms"], rows["oracle"]["tokens_per_ms"] + 1e-7)
+
+            # another draft's width does not matter to them, another block size or feature count does
+            meta = torch.load(t / "test" / "meta.pt", weights_only=True)
+            torch.save({**meta, "hidden_size": 999, "markov_rank": 999}, t / "test" / "meta.pt")
+            again = eval_conf_sched.evaluate(t / "test", heads, [1, 4], profiles, device="cpu")
+            self.assertEqual(again["results"], report["results"])
+            for cls in (PruneLinearHead, PruneBlockMLPHead):
+                for shape in ((n + 1, 20), (n, 19)):
+                    torch.save(cls(*shape).to_ckpt_dict(), t / "other.pt")
+                    with self.assertRaisesRegex(ValueError, "another draft"):
+                        eval_conf_sched.evaluate(t / "test", {"other": t / "other.pt"}, [1], profiles, device="cpu")
+            torch.save(GlobalSurvivalHead(n, hidden_size=CFG["hidden_size"], markov_rank=CFG["markov_rank"]).to_ckpt_dict(),
+                       t / "other.pt")
+            with self.assertRaisesRegex(ValueError, "another draft"):       # as before for the global head
+                eval_conf_sched.evaluate(t / "test", {"other": t / "other.pt"}, [1], profiles, device="cpu")
 
     def test_review_fixes_streaming_clamp_profiles_and_top16(self):
         # P1-1: explicit top16 matches default features_from_walk bit-for-bit

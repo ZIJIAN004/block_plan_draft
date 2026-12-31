@@ -9,8 +9,11 @@ Every head predicts the prefix survival q_i = P(L* >= i+1), i = 0..N-1, which is
   GlobalSurvivalHead    all slots attend to each other, over the features of the pruned Markov walk
                         (bench.prune.chain.PRUNE_FEATS) and optionally h and W1[prev]; trained on q itself.
                         Greedy drafting has fixed the whole block by then, so looking ahead leaks nothing.
+  PruneBlockMLPHead     the light main head: one MLP over the pruning features of the whole block, no attention
+  PruneLinearHead       one linear layer on the pruning features of a slot, shared by all slots: what the features alone
+                        are worth
 
-Both give step logits eta_i with q_i = prod_{j<=i} sigmoid(eta_j / T_j); ``fit_sts`` fits the temperatures T.
+All give step logits eta_i with q_i = prod_{j<=i} sigmoid(eta_j / T_j); ``fit_sts`` fits the temperatures T.
 """
 
 from __future__ import annotations
@@ -39,10 +42,13 @@ def slot_weights(n: int, gamma: float, device=None) -> torch.Tensor:
 
 
 class _CalibratedHead(nn.Module):
-    """The per-slot temperatures and the checkpoint format shared by both heads."""
+    """The per-slot temperatures and the checkpoint format shared by all heads. uses_* name the inputs a head takes."""
 
     arch: str
     config: dict
+    uses_h: bool
+    uses_w1: bool
+    uses_prune: bool
 
     def set_temperatures(self, temps: torch.Tensor) -> None:
         temps = torch.as_tensor(temps, dtype=torch.float32)
@@ -63,11 +69,27 @@ class _CalibratedHead(nn.Module):
         return head.to(device).eval()
 
 
+class _PruneNormHead(_CalibratedHead):
+    """A head whose buffers prune_mu and prune_sd standardise the pruning features."""
+
+    def set_prune_norm(self, mu: torch.Tensor, sd: torch.Tensor) -> None:
+        self.prune_mu.copy_(mu)
+        self.prune_sd.copy_(torch.where(sd > 1e-6, sd, torch.ones_like(sd)))    # a constant feature is only centred
+
+
+def _survival(eta: torch.Tensor, temperatures: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """(log q, q) of the step logits eta [B, N]: both non-increasing, q in (0, 1)."""
+    log_q = F.logsigmoid(eta / temperatures).cumsum(-1)
+    # exp stays a normal float32 below 1; cummin because exp itself need not be monotone to the last bit
+    return log_q, log_q.clamp(-80.0, -2.0 ** -23).exp().cummin(-1).values
+
+
 # ------------------------------------------------------------------------------------------------ Part 1: DSpark
 
 
 class DSparkConfidenceHead(_CalibratedHead):
     arch = "dspark"
+    uses_h, uses_w1, uses_prune = True, True, False
 
     def __init__(self, hidden_size: int, markov_rank: int, block_size: int, bias: bool = False) -> None:
         super().__init__()
@@ -135,7 +157,7 @@ def dspark_conf_loss(logits: torch.Tensor, c_star: torch.Tensor, mask: torch.Ten
 # ------------------------------------------------------------------------------------------------ Part 2: global head
 
 
-class GlobalSurvivalHead(_CalibratedHead):
+class GlobalSurvivalHead(_PruneNormHead):
     arch = "global"
 
     def __init__(self, block_size: int, feat_mode: str = "prune_only", monotone_mode: str = "hazard",
@@ -170,10 +192,6 @@ class GlobalSurvivalHead(_CalibratedHead):
         if monotone_mode == "pmf":
             self.full_proj = nn.Linear(d_model, 1)      # the logit of "all N accepted", from the block mean
 
-    def set_prune_norm(self, mu: torch.Tensor, sd: torch.Tensor) -> None:
-        self.prune_mu.copy_(mu)
-        self.prune_sd.copy_(torch.where(sd > 1e-6, sd, torch.ones_like(sd)))    # a constant feature is only centred
-
     def forward_step_logits(self, prune_feats: torch.Tensor | None = None, h: torch.Tensor | None = None,
                             w1_prev: torch.Tensor | None = None) -> dict[str, torch.Tensor | None]:
         """prune_feats [B, N, 20], h [B, N, H], w1_prev [B, N, r]; those the feat_mode does not use are ignored.
@@ -201,9 +219,7 @@ class GlobalSurvivalHead(_CalibratedHead):
             # logit(q_i / q_{i-1}) = log P(L* > i) - log P(L* = i): the normaliser cancels and nothing is subtracted
             # from 1, so this is finite wherever the logits are. The clamp only bounds what is saturated anyway.
             eta = (_log_tail(pmf)[:, 1:] - pmf[:, :-1]).clamp(-100.0, 100.0)
-        log_q = F.logsigmoid(eta / self.temperatures).cumsum(-1)
-        # exp stays a normal float32 below 1; cummin because exp itself need not be monotone to the last bit
-        q = log_q.clamp(-80.0, -2.0 ** -23).exp().cummin(-1).values
+        log_q, q = _survival(eta, self.temperatures)
         return dict(hazard_logits=eta, log_survival=log_q, survival=q, pmf_logits=pmf)
 
     def prefix_survival(self, prune_feats: torch.Tensor | None = None, h: torch.Tensor | None = None,
@@ -214,6 +230,80 @@ class GlobalSurvivalHead(_CalibratedHead):
 def _log_tail(logits: torch.Tensor) -> torch.Tensor:
     """log sum_{k >= i} exp(logits_k) for every i along the last dim."""
     return logits.flip(-1).logcumsumexp(-1).flip(-1)
+
+
+# ------------------------------------------------------------------------------------------------ Part 3: light heads
+
+
+class _PruneOnlyHead(_PruneNormHead):
+    """Step logits from the standardised pruning features alone. feat_slice keeps the first so many of them: 6 leaves
+    those of the backbone's own logits (m12..H16), what is known before the Markov walk. Subclasses give ``_eta``."""
+
+    uses_h, uses_w1, uses_prune = False, False, True
+
+    def __init__(self, block_size: int, prune_dim: int, feat_slice: int | None) -> None:
+        super().__init__()
+        self.eff_dim = prune_dim if feat_slice is None else feat_slice
+        if block_size < 1 or not 1 <= self.eff_dim <= prune_dim:
+            raise ValueError(f"need block_size >= 1 and 1 <= feat_slice <= prune_dim, got block_size {block_size}, "
+                             f"feat_slice {feat_slice}, prune_dim {prune_dim}")
+        self.register_buffer("prune_mu", torch.zeros(prune_dim))
+        self.register_buffer("prune_sd", torch.ones(prune_dim))
+        self.register_buffer("temperatures", torch.ones(block_size))
+
+    def _eta(self, x: torch.Tensor) -> torch.Tensor:
+        """[B, N, eff_dim] -> uncalibrated step logits [B, N]."""
+        raise NotImplementedError
+
+    def forward_step_logits(self, prune_feats: torch.Tensor) -> dict[str, torch.Tensor | None]:
+        """prune_feats [B, N, prune_dim] -> the dict of ``GlobalSurvivalHead.forward_step_logits``, pmf_logits None."""
+        eta = self._eta(((prune_feats.float() - self.prune_mu) / self.prune_sd)[..., :self.eff_dim])
+        log_q, q = _survival(eta, self.temperatures)
+        return dict(hazard_logits=eta, log_survival=log_q, survival=q, pmf_logits=None)
+
+    def prefix_survival(self, prune_feats: torch.Tensor) -> torch.Tensor:
+        return self.forward_step_logits(prune_feats)["survival"]
+
+
+class PruneLinearHead(_PruneOnlyHead):
+    """eta_i = w . x_i + b with one w and b for all slots: 21 parameters on the 20 features."""
+
+    arch = "prune_linear"
+
+    def __init__(self, block_size: int, prune_dim: int = 20, feat_slice: int | None = None) -> None:
+        super().__init__(block_size, prune_dim, feat_slice)
+        self.config = dict(block_size=block_size, prune_dim=prune_dim, feat_slice=feat_slice)
+        self.proj = nn.Linear(self.eff_dim, 1)
+
+    def _eta(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(x).squeeze(-1)
+
+
+class PruneBlockMLPHead(_PruneOnlyHead):
+    """An MLP from the features of the whole block to its N step logits, so every slot sees every other one. Static
+    shapes and no attention, which suits a CUDA graph. 35,463 parameters for 7 slots of 20 features."""
+
+    arch = "block_mlp"
+
+    def __init__(self, block_size: int, prune_dim: int = 20, hidden_dim: int = 128, n_hidden: int = 2,
+                 dropout: float = 0.0, feat_slice: int | None = None) -> None:
+        super().__init__(block_size, prune_dim, feat_slice)
+        if n_hidden < 1 or hidden_dim < 1 or not 0 <= dropout < 1:
+            raise ValueError(f"need n_hidden >= 1, hidden_dim >= 1 and 0 <= dropout < 1, got {n_hidden}, {hidden_dim}, "
+                             f"{dropout}")
+        self.config = dict(block_size=block_size, prune_dim=prune_dim, hidden_dim=hidden_dim, n_hidden=n_hidden,
+                           dropout=dropout, feat_slice=feat_slice)
+        layers, width = [], block_size * self.eff_dim
+        for _ in range(n_hidden):
+            layers += [nn.Linear(width, hidden_dim), nn.SiLU()] + ([nn.Dropout(dropout)] if dropout > 0 else [])
+            width = hidden_dim
+        self.mlp = nn.Sequential(*layers, nn.Linear(width, block_size))
+
+    def _eta(self, x: torch.Tensor) -> torch.Tensor:
+        return self.mlp(x.flatten(1))
+
+
+# ------------------------------------------------------------------------------------------------ survival loss
 
 
 def global_survival_loss(out: dict[str, torch.Tensor], z_surv: torch.Tensor, valid: torch.Tensor, gamma: float = 0.0,
